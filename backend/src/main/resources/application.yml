@@ -1,0 +1,45 @@
+spring:
+  application:
+    name: backend
+  datasource:
+    url: ${BACKEND_DB_URL:jdbc:postgresql://localhost:5432/backend}
+    username: ${BACKEND_DB_USER:backend}
+    password: ${BACKEND_DB_PASSWORD:}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  jackson:
+    time-zone: UTC
+
+server:
+  port: ${BACKEND_PORT_INTERNAL:8080}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
+
+logging:
+  structured:
+    format:
+      console: ${LOG_FORMAT:ecs}
+
+rte:
+  security:
+    demo-users:
+      enabled: ${RTE_DEMO_USERS_ENABLED:false}

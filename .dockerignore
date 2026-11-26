@@ -1,0 +1,17 @@
+# Контекст сборки Java-образов — корень репозитория. Frontend собирается из ./frontend.
+.git
+project-meta
+agent-sessions
+.verify
+**/target
+**/node_modules
+frontend
+performance
+scripts
+docs
+.env
+.env.*
+!.env.example
+.idea
+.vscode
+*.iml

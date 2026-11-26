@@ -40,3 +40,6 @@ Thumbs.db
 # Agent metadata is delivered separately
 agent-sessions/
 project-meta/
+
+# Логи локальных проверок scripts/verify.*
+.verify/

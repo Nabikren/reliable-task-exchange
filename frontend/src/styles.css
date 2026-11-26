@@ -1,0 +1,26 @@
+:root {
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  color: #1c2430;
+  background: #f4f6f9;
+  line-height: 1.5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.layout { max-width: 1080px; margin: 0 auto; padding: 0 24px 48px; }
+.header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 0; flex-wrap: wrap; }
+.brand { font-weight: 700; font-size: 1.15rem; color: #1f4e79; text-decoration: none; }
+nav { display: flex; gap: 8px; }
+.nav-link { padding: 8px 14px; border-radius: 8px; color: #1f4e79; text-decoration: none; font-weight: 500; }
+.nav-link:hover { background: #e3eaf3; }
+.nav-link--active { background: #1f4e79; color: #fff; }
+.status-bar { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; }
+.health { display: flex; align-items: center; gap: 8px; background: #fff; border: 1px solid #dde3ea; border-radius: 10px; padding: 10px 14px; }
+.health__dot { width: 10px; height: 10px; border-radius: 50%; background: #9aa5b1; }
+.health--up .health__dot { background: #2e8540; }
+.health--down .health__dot { background: #c9302c; }
+.health--unreachable .health__dot { background: #d98c00; }
+.health__title { font-weight: 600; }
+.health__time { color: #5b6672; font-size: 0.85rem; }
+.content { background: #fff; border: 1px solid #dde3ea; border-radius: 12px; padding: 24px 28px; }
+.page h1, .page h2 { margin-top: 0; }
+.muted { color: #5b6672; }

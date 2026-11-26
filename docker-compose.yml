@@ -1,0 +1,136 @@
+# Reliable Task Exchange — локальный стек этапа C01.
+# Запуск: docker compose up -d --build --wait
+# Остановка без потери данных: docker compose down   (данные удаляет только явный `down -v`)
+
+name: reliable-task-exchange
+
+services:
+  backend-db:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_DB: ${BACKEND_DB_NAME:-backend}
+      POSTGRES_USER: ${BACKEND_DB_USER:-backend}
+      POSTGRES_PASSWORD: ${BACKEND_DB_PASSWORD:-backend_local_dev_only}
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - backend-db-data:/var/lib/postgresql/data
+    networks:
+      - backend-data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  emulator-db:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_DB: ${EMULATOR_DB_NAME:-emulator}
+      POSTGRES_USER: ${EMULATOR_DB_USER:-emulator}
+      POSTGRES_PASSWORD: ${EMULATOR_DB_PASSWORD:-emulator_local_dev_only}
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - emulator-db-data:/var/lib/postgresql/data
+    networks:
+      - emulator-data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      BACKEND_DB_URL: jdbc:postgresql://backend-db:5432/${BACKEND_DB_NAME:-backend}
+      BACKEND_DB_USER: ${BACKEND_DB_USER:-backend}
+      BACKEND_DB_PASSWORD: ${BACKEND_DB_PASSWORD:-backend_local_dev_only}
+      RTE_DEMO_USERS_ENABLED: ${RTE_DEMO_USERS_ENABLED:-true}
+      LOG_FORMAT: ${LOG_FORMAT:-ecs}
+    depends_on:
+      backend-db:
+        condition: service_healthy
+    networks:
+      - backend-data
+      - integration
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
+
+  emulator:
+    build:
+      context: .
+      dockerfile: emulator/Dockerfile
+    environment:
+      EMULATOR_DB_URL: jdbc:postgresql://emulator-db:5432/${EMULATOR_DB_NAME:-emulator}
+      EMULATOR_DB_USER: ${EMULATOR_DB_USER:-emulator}
+      EMULATOR_DB_PASSWORD: ${EMULATOR_DB_PASSWORD:-emulator_local_dev_only}
+      LOG_FORMAT: ${LOG_FORMAT:-ecs}
+    depends_on:
+      emulator-db:
+        condition: service_healthy
+    networks:
+      - emulator-data
+      - integration
+    ports:
+      - "${EMULATOR_PORT:-8081}:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_BACKEND_BASE_URL: ${VITE_BACKEND_BASE_URL:-/backend}
+        VITE_EMULATOR_BASE_URL: ${VITE_EMULATOR_BASE_URL:-/emulator}
+    environment:
+      BACKEND_UPSTREAM: http://backend:8080
+      EMULATOR_UPSTREAM: http://emulator:8081
+    depends_on:
+      backend:
+        condition: service_healthy
+      emulator:
+        condition: service_healthy
+    networks:
+      - integration
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    restart: unless-stopped
+
+networks:
+  # Сети данных изолированы: backend не видит emulator-db, эмулятор не видит backend-db.
+  backend-data:
+    internal: true
+  emulator-data:
+    internal: true
+  # Общая сеть сервисов (HTTP между backend, эмулятором и frontend).
+  integration: {}
+
+volumes:
+  backend-db-data:
+  emulator-db-data:
