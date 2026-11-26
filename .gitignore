@@ -1,0 +1,42 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Java / Maven / Gradle
+**/target/
+**/.gradle/
+**/build/
+*.class
+
+# Node
+**/node_modules/
+**/dist/
+**/.vite/
+**/coverage/
+
+# Databases and runtime data
+**/data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Test and performance artifacts
+**/test-results/
+**/playwright-report/
+**/allure-results/
+performance/results/
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Agent metadata is delivered separately
+agent-sessions/
+project-meta/
