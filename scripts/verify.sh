@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Полная воспроизводимая проверка этапов C01–C02 (Linux/macOS/WSL/Git Bash).
+# Полная воспроизводимая проверка этапов C01–C04 (Linux/macOS/WSL/Git Bash).
 # Требуется только Docker (+ Compose v2). Java не нужна: Maven выполняется в контейнере JDK 21.
 # Node используется локально, если он есть, иначе — в контейнере node:22.
 #
@@ -27,6 +27,8 @@ VERIFY_PROJECT="${VERIFY_PROJECT:-rte-verify}"
 # R02-P2-001: посторонняя общая переменная LOG_FORMAT (значение, неизвестное Spring Boot) не должна влиять ни на
 # Maven-тесты, ни на Compose. Проект читает только RTE_LOG_FORMAT, поэтому проверки идут с враждебным значением.
 export LOG_FORMAT=json
+# Короткий таймаут ответа backend делает smoke потери ответа быстрым (lease 30 с > 2 с + 3 с + 2 с).
+export RTE_DELIVERY_REQUEST_TIMEOUT=3s
 export FRONTEND_PORT="${VERIFY_FRONTEND_PORT:-13000}"
 export BACKEND_PORT="${VERIFY_BACKEND_PORT:-18080}"
 export EMULATOR_PORT="${VERIFY_EMULATOR_PORT:-18081}"
@@ -54,6 +56,27 @@ expect_code() { # expect_code <expected> <description> <curl args...>
   [ "$got" = "$expected" ] && pass "$desc -> $got" || fail "$desc: ожидался $expected, получен $got"
 }
 expect_eq() { [ "$2" = "$3" ] && pass "$1 = $3" || fail "$1: ожидалось '$3', получено '$2'"; }
+json_field() { # json_field <name> — строковое или числовое поле плоского JSON из stdin
+  tr -d '\r\n' | grep -o "\"$1\":[ ]*\"\{0,1\}[^\",}]*" | head -1 | sed -E "s/\"$1\":[ ]*\"?//"
+}
+task_status() { # task_status <base-url> <taskId>
+  curl -s -u initiator:initiator-demo "$1/api/initiator/tasks/$2" | json_field status # демо-учётка, gitleaks:allow
+}
+emu_count() { # emu_count <taskId> -> JSON execution-count эмулятора
+  curl -s "http://localhost:$EMULATOR_PORT/api/diagnostics/execution-count?taskId=$1"
+}
+wait_for() { # wait_for <описание> <таймаут-с> <команда...>: ограниченное ожидание асинхронного события
+  local desc="$1" timeout="$2"; shift 2
+  local deadline=$(( $(date +%s) + timeout ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if "$@"; then pass "$desc"; return 0; fi
+    sleep 0.5
+  done
+  fail "$desc: не дождались за $timeout с"
+}
+status_is() { [ "$(task_status "$1" "$2")" = "$3" ]; }
+emu_state_is() { [ "$(emu_count "$1" | json_field state)" = "$2" ]; }
+emu_executions_are() { [ "$(emu_count "$1" | json_field executionCount)" = "$2" ]; }
 post_task() { # post_task <base-url> <idempotency-key> <title> -> "<http-code> <taskId|-> <Idempotent-Replayed|->"
   local body headers code id replayed
   local demo_auth="initiator:initiator-demo" # демо-учётка seed V1, gitleaks:allow
@@ -115,8 +138,8 @@ check_health_all() {
 check_data() { # check_data <phase>
   expect_eq "[$1] backend flyway V1..V3" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
     "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
-  expect_eq "[$1] emulator flyway V1" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
-    "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null")" "1:true"
+  expect_eq "[$1] emulator flyway V1..V2" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true"
   expect_eq "[$1] backend seed" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
     "select string_agg(username||'/'||role, ',' order by id) from demo_user")" "initiator/INITIATOR,operator/OPERATOR"
   expect_eq "[$1] emulator seed" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
@@ -148,14 +171,51 @@ run_stack() {
   expect_eq "POST /api/initiator/tasks (новый ключ)" "$(echo "$created" | cut -d' ' -f1,3)" "201 false"
   expect_eq "повтор того же submit" "$(post_task "$b" "$task_key" "verify smoke")" "200 $task_id true"
   expect_eq "тот же ключ, другой payload" "$(post_task "$b" "$task_key" "other payload" | cut -d' ' -f1)" "409"
-  expect_eq "task/idempotency/audit/outbox" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
-    "select (select count(*) from task where task_id = '$task_id')||'/'||(select count(*) from task_idempotency where task_id = '$task_id')||'/'||(select count(*) from task_audit_event where task_id = '$task_id')||'/'||(select count(*) from task_outbox where task_id = '$task_id' and status = 'PENDING')")" "1/1/1/1"
-  # C03: worker в обычном Compose выключен до появления эмулятора C04 — попыток доставки нет.
-  expect_eq "worker выключен: попыток доставки нет" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME"     "select count(*) from task_delivery_attempt")" "0"
+  expect_eq "task/idempotency/TASK_CREATED/outbox" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select (select count(*) from task where task_id = '$task_id')||'/'||(select count(*) from task_idempotency where task_id = '$task_id')||'/'||(select count(*) from task_audit_event where task_id = '$task_id' and event_type = 'TASK_CREATED')||'/'||(select count(*) from task_outbox where task_id = '$task_id')")" "1/1/1/1"
   expect_code 200 "operator GET /api/operator/tasks/{id}/attempts" -u operator:operator-demo "$b/api/operator/tasks/$task_id/attempts"
   expect_code 403 "operator POST /api/initiator/tasks" -u operator:operator-demo -H "Idempotency-Key: $task_key-op" \
     -H 'Content-Type: application/json' -d '{"title":"t","description":"d"}' "$b/api/initiator/tasks"
   expect_code 200 "operator GET /api/operator/tasks/{id}/audit" -u operator:operator-demo "$b/api/operator/tasks/$task_id/audit"
+
+  step "5b. Доставка в эмулятор и независимая проверка однократного исполнения (C04)"
+  local e="http://localhost:$EMULATOR_PORT" business_key
+  wait_for "backend: задание DELIVERY_ACCEPTED" 60 status_is "$b" "$task_id" DELIVERY_ACCEPTED
+  wait_for "эмулятор: операция EXECUTED" 30 emu_state_is "$task_id" EXECUTED
+  business_key="$(emu_count "$task_id" | json_field businessKey)"
+  expect_eq "эмулятор API: executionCount" "$(emu_count "$task_id" | json_field executionCount)" "1"
+  expect_eq "эмулятор API: принятых попыток" "$(emu_count "$task_id" | json_field attemptCount)" "1"
+  expect_eq "emulator-db SQL: исполнений businessKey" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select count(*) from ext_execution where business_key = '$business_key'")" "1"
+  expect_eq "attemptId backend = attemptId эмулятора" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select attempt_id from ext_delivery_attempt where business_key = '$business_key'")" \
+    "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" "select attempt_id from task_delivery_attempt where task_id = '$task_id' and outcome = 'ACKNOWLEDGED'")"
+  expect_eq "businessKey backend = businessKey эмулятора" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select business_key from task where task_id = '$task_id'")" "$business_key"
+  expect_eq "result outbox эмулятора сохранён (sender выключен)" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select count(*) from ext_result_dispatch where business_key = '$business_key' and state = 'PENDING'")" "1"
+
+  step "5c. Потеря ответа после исполнения: новый attemptId, тот же businessKey, одно исполнение"
+  expect_eq "fault plan установлен" "$(curl -s -X PUT -H 'Content-Type: application/json' \
+    -d '{"deliveryMode":"LOSE_RESPONSE_AFTER_EXECUTION","deliveryRemaining":1,"resultMode":"NORMAL","resultRemaining":0,"resultDelayMs":0}' \
+    "$e/api/control/fault-plan" | json_field deliveryMode)" "LOSE_RESPONSE_AFTER_EXECUTION"
+  local lost_id lost_bk
+  lost_id="$(post_task "$b" "$task_key-lost" "verify lost response" | cut -d' ' -f2)"
+  wait_for "эмулятор исполнил операцию до ACK" 30 emu_executions_are "$lost_id" 1
+  expect_eq "backend ещё не получил ACK" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select count(*) from task_delivery_attempt where task_id = '$lost_id' and outcome = 'ACKNOWLEDGED'")" "0"
+  wait_for "backend: после повтора DELIVERY_ACCEPTED" 90 status_is "$b" "$lost_id" DELIVERY_ACCEPTED
+  lost_bk="$(emu_count "$lost_id" | json_field businessKey)"
+  expect_eq "backend: первая попытка UNKNOWN, затем ACKNOWLEDGED" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select string_agg(outcome, ',' order by attempt_number) from task_delivery_attempt where task_id = '$lost_id'")" "UNKNOWN,ACKNOWLEDGED"
+  expect_eq "попытки backend и эмулятора совпадают" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select string_agg(attempt_id::text, ',' order by attempt_id) from ext_delivery_attempt where business_key = '$lost_bk'")" \
+    "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" "select string_agg(attempt_id::text, ',' order by attempt_id) from task_delivery_attempt where task_id = '$lost_id'")"
+  expect_eq "эмулятор: RESPONSE_LOST, затем ACK_SENT" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select string_agg(response_disposition, ',' order by accept_seq) from ext_delivery_attempt where business_key = '$lost_bk'")" "RESPONSE_LOST,ACK_SENT"
+  expect_eq "эмулятор API: executionCount после повтора" "$(emu_count "$lost_id" | json_field executionCount)" "1"
+  expect_eq "emulator-db: максимум исполнений на businessKey" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select coalesce(max(c), 0) from (select count(*) c from ext_execution group by business_key) x")" "1"
 
   step "6. Изоляция БД: backend <-/-> emulator"
   if dc exec -T backend getent hosts emulator-db >/dev/null 2>&1; then fail "backend разрешает имя emulator-db"; else pass "backend не видит emulator-db в сети"; fi
@@ -170,6 +230,10 @@ run_stack() {
     "select coalesce(to_regclass('public.demo_user')::text, 'absent')")" "absent"
   expect_eq "таблица emulator_setting в backend-db" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
     "select coalesce(to_regclass('public.emulator_setting')::text, 'absent')")" "absent"
+  expect_eq "таблица ext_operation в backend-db" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select coalesce(to_regclass('public.ext_operation')::text, 'absent')")" "absent"
+  expect_eq "таблица task в emulator-db" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select coalesce(to_regclass('public.task')::text, 'absent')")" "absent"
 
   step "7. Сохранность данных: restart и down/up без -v"
   local marker="verify-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -178,6 +242,13 @@ run_stack() {
   e_installed="$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "select installed_on from flyway_schema_history where version = '1'")"
   sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" "create table if not exists verify_marker(v text primary key); insert into verify_marker values ('$marker')" >/dev/null
   sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "insert into emulator_setting(setting_key, setting_value) values ('verify.marker', '$marker')" >/dev/null
+  # Fault plan эмулятора (result-режим не влияет на доставку) и внешние операции должны пережить рестарт.
+  curl -s -X PUT -H 'Content-Type: application/json' \
+    -d '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"DELAYED","resultRemaining":9,"resultDelayMs":1500}' \
+    "$e/api/control/fault-plan" >/dev/null
+  local emu_query="select string_agg(o.business_key||':'||o.state||':'||(select count(*) from ext_execution x where x.business_key = o.business_key)||':'||(select count(*) from ext_delivery_attempt a where a.business_key = o.business_key), ',' order by o.business_key) from ext_operation o"
+  local emu_state
+  emu_state="$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "$emu_query")"
 
   dc restart
   dc up -d --wait --wait-timeout 300
@@ -194,6 +265,14 @@ run_stack() {
   expect_eq "emulator V1 не переприменялась" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "select installed_on from flyway_schema_history where version = '1'")" "$e_installed"
   expect_eq "повтор submit после down/up" "$(post_task "http://localhost:$BACKEND_PORT" "$task_key" "verify smoke")" \
     "200 $task_id true"
+  expect_eq "эмулятор: операции, исполнения и попытки после down/up" \
+    "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "$emu_query")" "$emu_state"
+  local plan_after
+  plan_after="$(curl -s "$e/api/control/fault-plan")"
+  expect_eq "эмулятор: fault plan после down/up" \
+    "$(echo "$plan_after" | json_field resultMode)/$(echo "$plan_after" | json_field resultRemaining)/$(echo "$plan_after" | json_field resultDelayMs)" \
+    "DELAYED/9/1500"
+  curl -s -X POST "$e/api/control/fault-plan/reset" >/dev/null
 
   if [ "${KEEP_STACK:-0}" = "1" ]; then
     echo "Проверочный стек оставлен: docker compose -p $VERIFY_PROJECT down -v"

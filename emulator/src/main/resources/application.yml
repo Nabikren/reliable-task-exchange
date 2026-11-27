@@ -38,3 +38,24 @@ logging:
   structured:
     format:
       console: ${RTE_LOG_FORMAT:ecs}
+
+# C04. Control/diagnostics API эмулятора — только локальный демонстрационный стенд (без аутентификации).
+rte:
+  emulator:
+    instance-id: ${RTE_EMULATOR_INSTANCE_ID:}
+    lose-response-hold: ${RTE_EMULATOR_LOSE_RESPONSE_HOLD:20s}
+    execution:
+      enabled: ${RTE_EMULATOR_EXECUTION_ENABLED:true}
+      poll-interval: ${RTE_EMULATOR_EXECUTION_POLL_INTERVAL:500ms}
+      batch-size: ${RTE_EMULATOR_EXECUTION_BATCH_SIZE:20}
+    # Отправка результатов (callback C05). Выключена до появления endpoint в backend.
+    results:
+      enabled: ${RTE_EMULATOR_RESULTS_ENABLED:false}
+      callback-base-url: ${RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL:http://localhost:8080}
+      poll-interval: ${RTE_EMULATOR_RESULTS_POLL_INTERVAL:1s}
+      batch-size: ${RTE_EMULATOR_RESULTS_BATCH_SIZE:10}
+      connect-timeout: ${RTE_EMULATOR_RESULTS_CONNECT_TIMEOUT:2s}
+      request-timeout: ${RTE_EMULATOR_RESULTS_REQUEST_TIMEOUT:5s}
+      lease-duration: ${RTE_EMULATOR_RESULTS_LEASE_DURATION:30s}
+      backoff-base: ${RTE_EMULATOR_RESULTS_BACKOFF_BASE:1s}
+      backoff-cap: ${RTE_EMULATOR_RESULTS_BACKOFF_CAP:1m}

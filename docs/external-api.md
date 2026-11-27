@@ -1,8 +1,8 @@
 # Контракт внешнего сервиса v1
 
-Узкий HTTP-контракт, по которому backend доставляет задания во внешнюю систему. Эмулятор этапа C04 обязан
-реализовать его без изменений; backend (C03) проверен против настоящего локального HTTP-сервера, играющего
-роль этого сервиса.
+Узкий HTTP-контракт, по которому backend доставляет задания во внешнюю систему. Эмулятор (C04) реализует его
+без изменений; backend (C03) проверен и против настоящего локального HTTP-сервера, и против эмулятора в Compose.
+Ответ о результате исполнения приходит отдельным callback — см. [result-api.md](result-api.md).
 
 ## Запрос
 
@@ -74,3 +74,23 @@ Content-Type: application/json
 
 Тело ответа внешнего сервиса не сохраняется: в попытку и аудит записываются только HTTP-статус и
 машинный код исхода (`HTTP_503`, `CONNECT_FAILED`, `RESPONSE_TIMEOUT`, `MALFORMED_SUCCESS_BODY`, …).
+
+## Уточнения поведения эмулятора (C04, совместимые)
+
+Эмулятор не добавляет к контракту новых обязательных полей и служебных заголовков. Он уточняет семантику
+ответов, которую backend уже классифицирует:
+
+| Ситуация | Ответ эмулятора | Классификация backend |
+|---|---|---|
+| новый `businessKey` | `202`, операция принята (исполнение — отдельно) | `ACKNOWLEDGED` |
+| новый `attemptId` известного `businessKey` с теми же `taskId` и данными | `202` с **текущим** `attemptId`; попытка сохранена, второго исполнения нет | `ACKNOWLEDGED` |
+| повтор того же `attemptId` с тем же содержимым | идемпотентный `202`, новых строк нет | `ACKNOWLEDGED` |
+| тот же `attemptId` с другим содержимым; тот же `businessKey` с другим `taskId`/данными | `409` (`ATTEMPT_ID_CONFLICT` / `BUSINESS_KEY_CONFLICT`) | `PERMANENT_ERROR` |
+| неразбираемое тело, невалидные UUID/поля | `400` (`MALFORMED_REQUEST` / `INVALID_FIELD`) | `PERMANENT_ERROR` |
+| неизвестная `schemaVersion` | `422` (`SCHEMA_VERSION_UNSUPPORTED`) | `PERMANENT_ERROR` |
+| fault `UNAVAILABLE` / `TEMPORARY_ERROR` | `503` до принятия | `RETRYABLE_ERROR` |
+| fault `CONTENT_REJECTED` | `422` до принятия | `PERMANENT_ERROR` |
+| fault `LOSE_RESPONSE_AFTER_EXECUTION` | операция принята и **исполнена**, ответ не отправляется (запрос удерживается) | `UNKNOWN` → повтор с новым `attemptId` → `202` |
+
+Тела ошибок — `application/problem+json` с полем `code`; backend их не читает. Число HTTP-запросов не равно
+числу исполнений: независимый счётчик — `GET /api/diagnostics/operations/{businessKey}/execution-count`.

@@ -47,8 +47,10 @@ class NamespacedConfigurationTest {
             found++;
         }
         assertThat(found).isGreaterThanOrEqualTo(11);
+        // C04: в обычном Compose worker включён (эмулятор реализует контракт), в самом приложении — выключен.
         String compose = Files.readString(ROOT.resolve("docker-compose.yml"), StandardCharsets.UTF_8);
-        assertThat(compose).contains("RTE_DELIVERY_ENABLED: ${RTE_DELIVERY_ENABLED:-false}");
+        assertThat(compose).contains("RTE_DELIVERY_ENABLED: ${RTE_DELIVERY_ENABLED:-true}")
+                .contains("RTE_EMULATOR_RESULTS_ENABLED: ${RTE_EMULATOR_RESULTS_ENABLED:-false}");
     }
 
     @Test

@@ -29,13 +29,17 @@ class EmulatorMigrationIT {
     private MockMvc mvc;
 
     @Test
-    void flywayAppliedOwnV1Successfully() {
-        List<Map<String, Object>> history = jdbc.queryForList(
-                "select version, description, success from flyway_schema_history where version is not null");
-        assertThat(history).hasSize(1);
-        assertThat(history.getFirst())
+    void flywayAppliedOwnMigrationsSuccessfully() {
+        List<Map<String, Object>> history = jdbc.queryForList("select version, description, success"
+                + " from flyway_schema_history where version is not null order by installed_rank");
+        assertThat(history).hasSize(2);
+        assertThat(history.get(0))
                 .containsEntry("version", "1")
                 .containsEntry("description", "emulator settings")
+                .containsEntry("success", true);
+        assertThat(history.get(1))
+                .containsEntry("version", "2")
+                .containsEntry("description", "external operations faults results")
                 .containsEntry("success", true);
     }
 
@@ -44,7 +48,10 @@ class EmulatorMigrationIT {
         List<String> tables = jdbc.queryForList(
                 "select table_name from information_schema.tables where table_schema = 'public' order by table_name",
                 String.class);
-        assertThat(tables).containsExactly("emulator_setting", "flyway_schema_history");
+        assertThat(tables).containsExactly("emulator_setting", "ext_delivery_attempt", "ext_execution",
+                "ext_fault_plan", "ext_ingress_event", "ext_operation", "ext_result_dispatch", "ext_result_message",
+                "ext_result_send_attempt", "flyway_schema_history");
+        assertThat(tables).noneMatch(t -> t.startsWith("task") || t.equals("demo_user"));
     }
 
     @Test

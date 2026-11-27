@@ -1,4 +1,4 @@
-# Reliable Task Exchange — локальный стек этапа C01.
+# Reliable Task Exchange — локальный стек (этапы C01–C04).
 # Запуск: docker compose up -d --build --wait
 # Остановка без потери данных: docker compose down   (данные удаляет только явный `down -v`)
 
@@ -55,9 +55,11 @@ services:
       BACKEND_DB_PASSWORD: ${BACKEND_DB_PASSWORD:-backend_local_dev_only}
       RTE_DEMO_USERS_ENABLED: ${RTE_DEMO_USERS_ENABLED:-true}
       RTE_LOG_FORMAT: ${RTE_LOG_FORMAT:-ecs}
-      # Outbox worker выключен: эмулятор ещё не реализует POST /api/external/tasks (этап C04).
-      RTE_DELIVERY_ENABLED: ${RTE_DELIVERY_ENABLED:-false}
+      # C04: outbox worker доставляет задания в эмулятор по HTTP (сеть integration).
+      RTE_DELIVERY_ENABLED: ${RTE_DELIVERY_ENABLED:-true}
       RTE_DELIVERY_EXTERNAL_BASE_URL: ${RTE_DELIVERY_EXTERNAL_BASE_URL:-http://emulator:8081}
+      RTE_DELIVERY_CONNECT_TIMEOUT: ${RTE_DELIVERY_CONNECT_TIMEOUT:-2s}
+      RTE_DELIVERY_REQUEST_TIMEOUT: ${RTE_DELIVERY_REQUEST_TIMEOUT:-10s}
     depends_on:
       backend-db:
         condition: service_healthy
@@ -83,6 +85,13 @@ services:
       EMULATOR_DB_USER: ${EMULATOR_DB_USER:-emulator}
       EMULATOR_DB_PASSWORD: ${EMULATOR_DB_PASSWORD:-emulator_local_dev_only}
       RTE_LOG_FORMAT: ${RTE_LOG_FORMAT:-ecs}
+      # Control/diagnostics API эмулятора — только локальный демо-стенд (без аутентификации).
+      RTE_EMULATOR_EXECUTION_ENABLED: ${RTE_EMULATOR_EXECUTION_ENABLED:-true}
+      RTE_EMULATOR_LOSE_RESPONSE_HOLD: ${RTE_EMULATOR_LOSE_RESPONSE_HOLD:-20s}
+      # Отправка результатов выключена до появления POST /api/external/results в backend (C05);
+      # сформированные результаты остаются в result outbox эмулятора и доступны через диагностику.
+      RTE_EMULATOR_RESULTS_ENABLED: ${RTE_EMULATOR_RESULTS_ENABLED:-false}
+      RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL: ${RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL:-http://backend:8080}
     depends_on:
       emulator-db:
         condition: service_healthy

@@ -6,12 +6,12 @@
 
 ## Статус
 
-**Этап C03 — outbox worker, попытки доставки и автоматические повторы.** Поверх каркаса C01 и модели
-заданий C02 (идемпотентное создание, аудит, outbox в одной транзакции) backend умеет надёжно доставлять
-задание во внешний HTTP-сервис: lease и `FOR UPDATE SKIP LOCKED`, новый `attempt_id` на каждую отправку,
-бесконечные повторы временных ошибок с capped exponential backoff, parking содержательных отказов,
-восстановление после падения и ручной повтор оператора. Эмулятор с контрактом доставки появится в C04,
-поэтому в обычном Compose worker **выключен** (см. «Ограничения этапа C03»).
+**Этап C04 — сохраняемый эмулятор внешней системы.** Поверх C01–C03 (идемпотентное создание заданий,
+outbox worker с lease, новым `attempt_id` на каждую отправку и бесконечными повторами) эмулятор стал
+самостоятельным внешним сервисом со своей PostgreSQL: принимает задания по контракту v1, отделяет принятие от
+фактического исполнения, исполняет каждый `businessKey` не более одного раза, детерминированно воспроизводит
+сбои и сохраняет результаты для будущего callback C05. В обычном Compose доставка **включена**, отправка
+результатов — выключена до C05 (см. «Ограничения этапа C04»).
 
 ## Структура
 
@@ -61,6 +61,8 @@ docker compose up -d --build --wait
 | Backend Actuator | http://localhost:8080/actuator/health |
 | Emulator health | http://localhost:8081/api/health |
 | Emulator settings | http://localhost:8081/api/settings |
+| Emulator fault plan (демо) | http://localhost:8081/api/control/fault-plan |
+| Emulator diagnostics | http://localhost:8081/api/diagnostics/summary |
 
 Базы данных наружу не публикуются. Доступ для диагностики:
 
@@ -232,7 +234,7 @@ HTTP-статус и машинный код ошибки — без lease token
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `RTE_DELIVERY_ENABLED` | `false` | запуск фонового worker (в Compose — `false` до C04) |
+| `RTE_DELIVERY_ENABLED` | `false` | запуск фонового worker (в Compose — `true`: доставка в эмулятор) |
 | `RTE_DELIVERY_EXTERNAL_BASE_URL` | `http://localhost:8081` (Compose: `http://emulator:8081`) | базовый URL внешнего сервиса, без учётных данных |
 | `RTE_DELIVERY_WORKER_ID` | имя хоста + суффикс | владелец lease в БД и попытках |
 | `RTE_DELIVERY_POLL_INTERVAL` | `1s` | пауза между тиками |
@@ -244,6 +246,67 @@ HTTP-статус и машинный код ошибки — без lease token
 | `RTE_DELIVERY_BACKOFF_CAP` | `5m` | максимальная задержка |
 | `RTE_DELIVERY_BACKOFF_JITTER_RATIO` | `0.5` | доля случайного уменьшения задержки (0..1) |
 | `RTE_LOG_FORMAT` | `ecs` | формат структурированных логов (`ecs`, `logstash`, `gelf`); общая `LOG_FORMAT` не читается |
+
+## Эмулятор внешней системы (C04)
+
+Эмулятор реализует [контракт доставки](docs/external-api.md) и формирует результаты по
+[callback-контракту C05](docs/result-api.md). Важно различать:
+
+| Событие | Где видно | Что означает |
+|---|---|---|
+| HTTP-попытка | `GET /api/diagnostics/ingress` | любой распознанный запрос, включая отказы до принятия |
+| Принятие | `attempts` операции, ответ `202` | операция/попытка сохранены; это ещё не исполнение |
+| Фактическое исполнение | `executionCount` | `ACCEPTED → EXECUTED` отдельной транзакцией, не более одного раза на `businessKey` |
+| Result message | `messages`, `dispatches` операции | сохранённый результат и история его отправок |
+
+### Независимая проверка числа исполнений
+
+```bash
+# по taskId из backend (источник истины — БД эмулятора, не backend)
+curl -s "http://localhost:8081/api/diagnostics/execution-count?taskId=<taskId>"
+# {"businessKey":"…","taskId":"…","state":"EXECUTED","executionCount":1,"attemptCount":2}
+curl -s http://localhost:8081/api/diagnostics/operations/<businessKey>     # попытки, сообщения, отправки
+curl -s http://localhost:8081/api/diagnostics/summary                       # maxExecutionsPerBusinessKey = 1
+docker compose exec emulator-db psql -U emulator -d emulator \
+  -c "select business_key, count(*) from ext_execution group by business_key having count(*) > 1"   # пусто
+```
+
+### Демо-сценарии сбоев (control API — только локальный стенд, без аутентификации)
+
+План конечный: режим действует на следующие `N` подходящих запросов (или операций), затем сам возвращается к
+`NORMAL`. Состояние хранится в БД эмулятора и переживает рестарт.
+
+```bash
+E=http://localhost:8081/api/control/fault-plan
+curl -s $E                                                    # текущий план
+curl -s -X PUT $E -H 'Content-Type: application/json' -d \
+  '{"deliveryMode":"LOSE_RESPONSE_AFTER_EXECUTION","deliveryRemaining":1,"resultMode":"NORMAL","resultRemaining":0,"resultDelayMs":0}'
+curl -s -X POST $E/reset                                      # NORMAL
+```
+
+| `deliveryMode` | Поведение | Что видно в backend |
+|---|---|---|
+| `NORMAL` | `202`, затем исполнение | `DELIVERY_ACCEPTED` |
+| `UNAVAILABLE` | `503 SERVICE_UNAVAILABLE` до принятия | повтор с backoff |
+| `TEMPORARY_ERROR` | `503 TEMPORARY_ERROR` до принятия | повтор с backoff |
+| `CONTENT_REJECTED` | `422` до принятия | `DELIVERY_PROBLEM` (parking) |
+| `LOSE_RESPONSE_AFTER_EXECUTION` | принятие и **фактическое исполнение**, затем ответ не отправляется | `UNKNOWN` → повтор с новым `attemptId` → `202`, `executionCount` остаётся `1` |
+
+`resultMode` (`NORMAL`, `DELAYED` + `resultDelayMs`, `DUPLICATE`, `OLD_AFTER_NEW`, `MALFORMED`) фиксируется для
+операции в момент принятия — см. [result-api.md](docs/result-api.md). `PUT` заменяет план целиком; необязательный
+`expectedVersion` даёт compare-and-set (`409 FAULT_PLAN_VERSION_CONFLICT`).
+
+### Настройки эмулятора
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `RTE_EMULATOR_EXECUTION_ENABLED` | `true` | фоновое исполнение принятых операций |
+| `RTE_EMULATOR_EXECUTION_POLL_INTERVAL` / `_BATCH_SIZE` | `500ms` / `20` | частота и пакет исполнителя |
+| `RTE_EMULATOR_LOSE_RESPONSE_HOLD` | `20s` | удержание запроса без ответа (больше таймаута backend) |
+| `RTE_EMULATOR_RESULTS_ENABLED` | `false` | отправка результатов в backend (до C05 — выключено) |
+| `RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL` | `http://localhost:8080` (Compose: `http://backend:8080`) | получатель результатов |
+| `RTE_EMULATOR_RESULTS_CONNECT_TIMEOUT` / `_REQUEST_TIMEOUT` | `2s` / `5s` | таймауты отправки результата |
+| `RTE_EMULATOR_RESULTS_BACKOFF_BASE` / `_CAP` | `1s` / `1m` | повторы отправки (без лимита) |
 
 ## Тесты и проверки
 
@@ -271,9 +334,11 @@ scripts/verify.sh
 4. `stack` — чистый `build`/`up` в **отдельном** Compose-проекте `rte-verify` (порты 13000/18080/18081,
    собственные volume), health всех сервисов и прокси frontend, серверная проверка ролей, изоляция БД
    (сеть, роли, таблицы), HTTP-smoke создания задания (`201` → повтор `200` → другой payload `409`,
-   по одной строке task/idempotency/audit/outbox; worker выключен — попыток доставки нет, история попыток
-   доступна оператору), `restart` и `down`/`up` без `-v` с проверкой маркерных
-   записей, неизменной истории Flyway и повтора submit после перезапуска. В конце проверочный стек удаляется
+   по одной строке task/idempotency/audit/outbox), доставка в эмулятор до `DELIVERY_ACCEPTED` с независимой
+   проверкой `executionCount = 1` через API и SQL emulator-db, smoke потери ответа после исполнения (первая
+   попытка `UNKNOWN`, повтор с новым `attemptId` и тем же `businessKey`, `ACKNOWLEDGED`, одно исполнение),
+   `restart` и `down`/`up` без `-v` с проверкой маркерных записей, неизменной истории Flyway, повтора submit,
+   внешних операций, попыток, числа исполнений и fault plan эмулятора. В конце проверочный стек удаляется
    вместе со своими volume; рабочий стек не затрагивается.
 
 Тесты заданий C02 (`backend/src/test/java/.../task`):
@@ -296,12 +361,28 @@ retry:
 | `ManualRetryIT` | ручной повтор из `PARKED` и `PENDING`, actor/причина в аудите, попытка `MANUAL` с новым ID; идемпотентность ключа, `OPERATOR_ACTION_KEY_REUSED`, 10 одновременных кликов → одно изменение; `409` для `IN_PROGRESS`/`ACKNOWLEDGED`; `401`/`403` и валидация; история попыток упорядочена и без чувствительных полей |
 | `DeliveryRestartIT` | расписание повтора и история попыток переживают полный перезапуск приложения (запуск с `LOG_FORMAT=json`) |
 | `DeliverySchemaUpgradeIT` | `V3` поверх реальной `V1+V2` с существующими task/outbox/audit строками и новые ограничения |
-| `RetryBackoffTest`, `NamespacedConfigurationTest` | backoff на ранних и огромных номерах, cap и jitter; только `RTE_LOG_FORMAT`/`RTE_DELIVERY_*`, worker выключен по умолчанию, небезопасные настройки отвергаются |
+| `RetryBackoffTest`, `NamespacedConfigurationTest` | backoff на ранних и огромных номерах, cap и jitter; только `RTE_LOG_FORMAT`/`RTE_DELIVERY_*`, worker выключен в приложении по умолчанию и включён в Compose, небезопасные настройки отвергаются |
 
 Внешняя переменная `LOG_FORMAT` проекту безразлична: `scripts/verify.*` специально выставляют `LOG_FORMAT=json`
 на весь прогон Maven и Compose.
 
-Только backend: `mvnw.cmd -pl backend -am verify` (Windows) / `./mvnw -pl backend -am verify`.
+Тесты эмулятора C04 (`emulator/src/test/java/...`) — реальный PostgreSQL и настоящий HTTP (JDK `HttpClient`):
+
+| Тест | Что доказывает |
+|---|---|
+| `ExternalTaskIngressIT` | `202` и отдельное исполнение, result outbox, `executionCount = 1`; новый `attemptId` — новая попытка без исполнения; идемпотентный повтор и `409` конфликтов без перезаписи; `400`/`422` без `500` и с журналом; append-only в БД; пагинация диагностики |
+| `IngressConcurrencyIT` | 16 одновременных разных `attemptId` одного `businessKey` → одна операция; 16 одинаковых → одна попытка; 4 конкурентных исполнителя → ровно одно исполнение на ключ |
+| `FaultModesIT` | control API (замена, сброс, CAS, валидация); каждый delivery-режим; последний fault тратится ровно одним из 10 параллельных запросов; потеря ответа после исполнения через TCP-таймаут и повтор с новым `attemptId` при одном исполнении |
+| `ResultSenderIT` | все result-режимы против локального HTTP-приёмника, задержка по управляемым часам, план фиксируется при принятии, повторы и строгий порядок отправок |
+| `EmulatorRestartIT` | принятая операция, попытки и fault plan переживают перезапуск; сбой посреди исполнения откатывается и не теряет операцию |
+| `EmulatorSchemaUpgradeIT`, `EmulatorMigrationIT` | `V2` поверх `V1`, `flyway validate`, только собственные таблицы |
+| `IncomingTaskTest` | разбор и валидация контракта v1, отпечаток |
+
+Сквозной сценарий «настоящий backend C03 + настоящий эмулятор» (нормальная доставка и потеря ответа после
+исполнения) проверяется Compose-smoke в `scripts/verify.*`: в одном Maven-модуле два приложения не запускаются,
+потому что classpath backend (миграции, security) попал бы в контекст эмулятора.
+
+Только backend: `mvnw.cmd -pl backend -am verify`; только эмулятор: `mvnw.cmd -pl emulator -am verify`.
 
 Лог каждого запуска — `.verify/verify-<UTC>.log`, итог — `.verify/last-result.txt`.
 
@@ -320,7 +401,8 @@ npm run dev                  # Vite dev server :5173, проксирует /back
   `flyway_schema_history`.
 - backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`,
   `V2__tasks_idempotency_audit_outbox.sql`, `V3__delivery_worker_attempts.sql`).
-- emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`).
+- emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`,
+  `V2__external_operations_faults_results.sql`).
 - Новые изменения — только новыми файлами `V<N>__<описание>.sql`; применённые миграции не редактируются.
 - Hibernate работает в режиме `ddl-auto=validate`: схема меняется только миграциями.
 - Применённые версии: `select version, description, success from flyway_schema_history;`.
@@ -336,25 +418,25 @@ docker compose up -d --wait   # повторный запуск с теми же
 `docker compose down -v` **удаляет** volume `backend-db-data` и `emulator-db-data` со всеми данными.
 Используйте только для намеренного сброса.
 
-## Ограничения этапа C03
+## Ограничения этапа C04
 
-- Эмулятор ещё не реализует `POST /api/external/tasks` (этап C04), поэтому в обычном Compose
-  `RTE_DELIVERY_ENABLED=false`: задания остаются `PENDING_DELIVERY`, попыток нет. Worker проверен
-  интеграционными тестами против настоящего локального HTTP-сервера; включать его в Compose до C04 не нужно —
-  запросы получат `404` и запись будет запаркована как протокольная ошибка.
-- Входящие результаты исполнения (inbox), reconciliation и «Считать выполненным» — следующие этапы;
-  `DELIVERY_ACCEPTED` — только подтверждение приёма.
+- Backend ещё не принимает результаты (`POST /api/external/results` — C05), поэтому отправка результатов
+  эмулятора выключена: сообщения сохраняются в result outbox и видны через диагностику. Inbox,
+  reconciliation и «Считать выполненным» — следующие этапы; `DELIVERY_ACCEPTED` — только подтверждение приёма.
+- Control и diagnostics API эмулятора — локальный демонстрационный механизм без аутентификации, не production API.
+- Потеря ответа моделируется удержанием запроса без ответа (до `RTE_EMULATOR_LOSE_RESPONSE_HOLD`), а не обрывом
+  соединения с частичным телом.
+- Журнал входящих запросов эмулятора растёт без ограничения срока хранения (демо-стенд).
 - `Retry-After` внешнего сервиса не учитывается: задержку определяет собственный backoff.
 - Владелец задания привязан к `demo_user`; реальная схема пользователей появится вместе со способом входа.
 - Записи идемпотентности хранятся бессрочно (политика срока хранения ключей не определена).
 - Списки используют offset-пагинацию: детерминирована при неизменных данных; при одновременных вставках
   новые задания сдвигают страницы (keyset-пагинация — при необходимости на этапе производительности).
 - Frontend не показывает задания: API доступен через HTTP (curl, тесты).
-- Эмулятор не имеет fault modes и бизнес-исполнения; есть только сохраняемая конфигурация.
 - Разделы UI «Мои задания» и «Оператор» — заготовки без данных; вход в UI не реализован.
 - Аутентификация — демонстрационная HTTP Basic для серверной проверки ролей; способ входа для UI
   будет выбран вместе с пользовательскими сценариями.
-- Эмулятор не защищён аутентификацией (внутренний стенд); сетевой доступ ограничен Compose.
+- Эмулятор не защищён аутентификацией (внутренний стенд); БД эмулятора недоступна backend по сети и ролям.
 - Playwright E2E и k6-сценарии ещё не добавлены (`performance/` — заготовка).
 - Docker-образы собираются без запуска тестов; тесты — отдельный шаг `scripts/verify.*`.
 

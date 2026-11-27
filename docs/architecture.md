@@ -1,4 +1,4 @@
-# Архитектура (этапы C01–C03)
+# Архитектура (этапы C01–C04)
 
 Каркас состоит из двух независимых Spring Boot сервисов, React-интерфейса и двух PostgreSQL. Каждый
 сервис владеет только своей БД и своей историей миграций Flyway. Взаимодействие между backend и эмулятором
@@ -27,9 +27,10 @@ flowchart LR
     user -->|"/"| fe
     fe -->|"/backend/* → proxy"| be
     fe -->|"/emulator/* → proxy"| em
-    be -.->|"доставка POST /api/external/tasks<br/>(worker выключен до C04)"| em
+    be -->|"доставка POST /api/external/tasks (HTTP)"| em
+    em -.->|"результаты POST /api/external/results<br/>(выключено до C05)"| be
     be -->|"JDBC, Flyway: demo_user, task, task_idempotency,<br/>task_audit_event, task_outbox,<br/>task_delivery_attempt, task_operator_action"| bdb
-    em -->|"JDBC, Flyway: emulator_setting"| edb
+    em -->|"JDBC, Flyway: emulator_setting, ext_operation,<br/>ext_delivery_attempt, ext_execution, ext_result_*"| edb
 
     be x--x|"нет сети и нет учётных данных"| edb
     em x--x|"нет сети и нет учётных данных"| bdb
@@ -178,12 +179,53 @@ stateDiagram-v2
 приложения текущая запись дорабатывается (HTTP ограничен таймаутами), новые тики не стартуют. Создаётся только
 при `RTE_DELIVERY_ENABLED=true`.
 
-### emulator
+### emulator (C04, миграция `V2` эмулятора)
 
-- Отдельный процесс, отдельный datasource, отдельная история Flyway.
-- `GET /api/health`, `GET /api/settings` (только чтение конфигурации).
-- `emulator_setting` — расширяемое хранилище «ключ — значение» для будущих fault modes. Заранее
-  захардкоженных ответов и режимов сбоев нет.
+Отдельный процесс, отдельный datasource, отдельная история Flyway. Реализует контракт
+[external-api.md](external-api.md), исполняет каждый `businessKey` не более одного раза, воспроизводит сбои и
+формирует результаты ([result-api.md](result-api.md)). Решения — ADR-010.
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACCEPTED: POST /api/external/tasks (транзакция приёма, 202)
+    ACCEPTED --> EXECUTED: исполнитель (отдельная транзакция: ext_execution + result outbox)
+    EXECUTED --> EXECUTED: новый attemptId того же businessKey — новая попытка, без исполнения
+```
+
+| Таблица | Назначение |
+|---|---|
+| `ext_operation` | внешняя операция: `business_key` (PK), `task_id`, данные, отпечаток, `state` `ACCEPTED`/`EXECUTED`, `accepted_at`, `executed_at`, зафиксированный result plan |
+| `ext_delivery_attempt` | все принятые `attempt_id` (PK), порядок приёма `accept_seq`, `response_disposition` `ACK_SENT`/`RESPONSE_LOST`; append-only |
+| `ext_execution` | факт исполнения; `unique(business_key)` — источник истины `executionCount`; append-only |
+| `ext_ingress_event` | журнал каждого распознанного входа, включая отказы до принятия, конфликты и невалидные запросы; append-only |
+| `ext_fault_plan` | одна строка: delivery- и result-режимы с конечными счётчиками, задержка, `version` |
+| `ext_result_message` | логические сообщения результата (`message_id`, статус, `external_created_at`); append-only |
+| `ext_result_dispatch` | result outbox: отправки сообщений (`dispatch_seq` задаёт порядок), lease, `due_at` |
+| `ext_result_send_attempt` | история HTTP-отправок результата; допускается только одно завершение открытой попытки |
+
+Транзакционные границы:
+
+1. **Приём** (одна транзакция, без исполнения и сети): расход delivery-fault → отказ до принятия (`503`/`422`,
+   событие журнала) либо `insert ext_operation … on conflict do nothing` / проверка `taskId` и отпечатка →
+   `insert ext_delivery_attempt … on conflict do nothing` / проверка повтора → событие журнала. Для новой
+   операции в той же транзакции фиксируется result plan. Конфликт откатывает всё (в том числе расход fault).
+2. **Исполнение** (отдельная транзакция): `select … for update skip locked` готовой операции → `insert
+   ext_execution` → `ACCEPTED → EXECUTED` → сообщения и отправки result outbox. Фоновый исполнитель — один поток
+   (`RTE_EMULATOR_EXECUTION_POLL_INTERVAL`, 500 мс). Падение до commit откатывает всё; операция остаётся ACCEPTED.
+3. **Потеря ответа** (`LOSE_RESPONSE_AFTER_EXECUTION`): после commit приёма — исполнение отдельной транзакцией
+   в обработчике запроса, затем ответ не отправляется (запрос удерживается `RTE_EMULATOR_LOSE_RESPONSE_HOLD`).
+4. **Отправка результата** (worker, выключен до C05): короткая транзакция захвата отправки (`for update skip
+   locked`, lease, открытая попытка) → HTTP вне транзакции (deadline `connect + request`) → CAS-завершение по
+   `dispatch_id + lease_token`. Неуспех — повтор с backoff без лимита; истёкшая lease → попытка `ABANDONED`.
+
+API (все — локальный демо-стенд, без аутентификации):
+
+- `POST /api/external/tasks` — контракт v1;
+- `GET|PUT /api/control/fault-plan`, `POST /api/control/fault-plan/reset` — сценарий сбоев;
+- `GET /api/diagnostics/operations[?taskId=&page=&size=]`, `/operations/{businessKey}`,
+  `/operations/{businessKey}/execution-count`, `/execution-count?taskId=`, `/summary`, `/ingress` — read-only
+  диагностика (страницы 1..100, детерминированная сортировка);
+- `GET /api/health`, `GET /api/settings` — без изменений.
 
 ### frontend
 
@@ -192,7 +234,7 @@ stateDiagram-v2
   (по умолчанию относительные `/backend` и `/emulator`, их проксирует nginx; в dev — Vite).
 - Адреса upstream для nginx задаются переменными окружения контейнера `BACKEND_UPSTREAM` / `EMULATOR_UPSTREAM`.
 
-## Будущее развитие (вне C01–C03)
+## Будущее развитие (вне C01–C04)
 
-Эмулятор с контрактом v1 и fault modes (C04), inbox результатов, reconciliation и «Считать выполненным» описаны в
+Inbox результатов (C05), reconciliation и «Считать выполненным» описаны в
 [requirements.md](requirements.md) и [decisions.md](decisions.md) и добавляются следующими задачами.

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Полная воспроизводимая проверка этапов C01–C02 на Windows (PowerShell 5.1+ или 7+).
+  Полная воспроизводимая проверка этапов C01–C04 на Windows (PowerShell 5.1+ или 7+).
 
 .DESCRIPTION
   Требуется только Docker Desktop (Compose v2). Java не нужна: Maven выполняется в контейнере JDK 21.
@@ -36,6 +36,8 @@ $VerifyProject = if ($env:VERIFY_PROJECT) { $env:VERIFY_PROJECT } else { 'rte-ve
 # R02-P2-001: посторонняя общая переменная LOG_FORMAT (значение, неизвестное Spring Boot) не должна влиять ни на
 # Maven-тесты, ни на Compose. Проект читает только RTE_LOG_FORMAT, поэтому проверки идут с враждебным значением.
 $env:LOG_FORMAT = 'json'
+# Короткий таймаут ответа backend делает smoke потери ответа быстрым (lease 30 с > 2 с + 3 с + 2 с).
+$env:RTE_DELIVERY_REQUEST_TIMEOUT = '3s'
 $env:FRONTEND_PORT = if ($env:VERIFY_FRONTEND_PORT) { $env:VERIFY_FRONTEND_PORT } else { '13000' }
 $env:BACKEND_PORT = if ($env:VERIFY_BACKEND_PORT) { $env:VERIFY_BACKEND_PORT } else { '18080' }
 $env:EMULATOR_PORT = if ($env:VERIFY_EMULATOR_PORT) { $env:VERIFY_EMULATOR_PORT } else { '18081' }
@@ -103,6 +105,34 @@ function Expect-Code([int] $Expected, [string] $Desc, [string] $Url, [string] $U
 }
 function Expect-Eq([string] $Desc, [string] $Actual, [string] $Expected) {
     if ($Actual -eq $Expected) { Pass "$Desc = $Expected" } else { Fail "${Desc}: ожидалось '$Expected', получено '$Actual'" }
+}
+function Get-Json([string] $Url, [string] $User = '', [string] $Password = '') {
+    $headers = @{}
+    if ($User) {
+        $token = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("${User}:${Password}"))
+        $headers['Authorization'] = "Basic $token"
+    }
+    try { return Invoke-RestMethod -Uri $Url -Headers $headers -TimeoutSec 15 } catch { return $null }
+}
+function Put-Json([string] $Url, [string] $Body) {
+    return Invoke-RestMethod -Uri $Url -Method Put -Body ([Text.Encoding]::UTF8.GetBytes($Body)) -ContentType 'application/json' -TimeoutSec 15
+}
+function Wait-For([string] $Desc, [scriptblock] $Condition, [int] $TimeoutSec = 60) {
+    # Ограниченное ожидание асинхронного события (доставка worker, исполнение эмулятора).
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $value = & $Condition
+        if ($value) { Pass "$Desc"; return $value }
+        Start-Sleep -Milliseconds 500
+    }
+    Fail "${Desc}: не дождались за $TimeoutSec с"
+}
+function Task-Status([string] $BaseUrl, [string] $TaskId) {
+    $t = Get-Json "$BaseUrl/api/initiator/tasks/$TaskId" 'initiator' 'initiator-demo'
+    if ($t) { return [string] $t.status } else { return '' }
+}
+function Emulator-Count([string] $TaskId) {
+    return Get-Json "http://localhost:$($env:EMULATOR_PORT)/api/diagnostics/execution-count?taskId=$TaskId"
 }
 function Post-Task([string] $BaseUrl, [string] $Key, [string] $Title, [string] $User = 'initiator', [string] $Password = 'initiator-demo') {
     # Возвращает "<http-code> <taskId|-> <Idempotent-Replayed|->" (только ASCII, без зависимости от кодировки консоли).
@@ -180,7 +210,7 @@ function Check-HealthAll {
 
 function Check-Data([string] $Phase) {
     Expect-Eq "[$Phase] backend flyway V1..V3" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true'
-    Expect-Eq "[$Phase] emulator flyway V1" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null") '1:true'
+    Expect-Eq "[$Phase] emulator flyway V1..V2" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true'
     Expect-Eq "[$Phase] backend seed" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(username||'/'||role, ',' order by id) from demo_user") 'initiator/INITIATOR,operator/OPERATOR'
     Expect-Eq "[$Phase] emulator seed" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from emulator_setting where setting_key = 'instance.label'") '1'
 }
@@ -210,10 +240,35 @@ function Run-Stack {
     Expect-Eq 'POST /api/initiator/tasks (новый ключ)' ((($created -split ' ')[0, 2]) -join ' ') '201 false'
     Expect-Eq 'повтор того же submit' (Post-Task $b $taskKey 'verify smoke') "200 $taskId true"
     Expect-Eq 'тот же ключ, другой payload' ((Post-Task $b $taskKey 'other payload') -split ' ')[0] '409'
-    Expect-Eq 'task/idempotency/audit/outbox' (Sql 'backend-db' $BackendDbUser $BackendDbName "select (select count(*) from task where task_id = '$taskId')||'/'||(select count(*) from task_idempotency where task_id = '$taskId')||'/'||(select count(*) from task_audit_event where task_id = '$taskId')||'/'||(select count(*) from task_outbox where task_id = '$taskId' and status = 'PENDING')") '1/1/1/1'
-    # C03: worker в обычном Compose выключен до появления эмулятора C04 — попыток доставки нет.
-    Expect-Eq 'worker выключен: попыток доставки нет' (Sql 'backend-db' $BackendDbUser $BackendDbName "select count(*) from task_delivery_attempt") '0'
+    Expect-Eq 'task/idempotency/TASK_CREATED/outbox' (Sql 'backend-db' $BackendDbUser $BackendDbName "select (select count(*) from task where task_id = '$taskId')||'/'||(select count(*) from task_idempotency where task_id = '$taskId')||'/'||(select count(*) from task_audit_event where task_id = '$taskId' and event_type = 'TASK_CREATED')||'/'||(select count(*) from task_outbox where task_id = '$taskId')") '1/1/1/1'
     Expect-Code 200 'operator GET /api/operator/tasks/{id}/attempts' "$b/api/operator/tasks/$taskId/attempts" 'operator' 'operator-demo'
+
+    Step '5b. Доставка в эмулятор и независимая проверка однократного исполнения (C04)'
+    $null = Wait-For 'backend: задание DELIVERY_ACCEPTED' { (Task-Status $b $taskId) -eq 'DELIVERY_ACCEPTED' } 60
+    $op = Wait-For 'эмулятор: операция EXECUTED' { $c = Emulator-Count $taskId; if ($c -and $c.state -eq 'EXECUTED') { $c } } 30
+    $businessKey = [string] $op.businessKey
+    Expect-Eq 'эмулятор API: executionCount' ([string] $op.executionCount) '1'
+    Expect-Eq 'эмулятор API: принятых попыток' ([string] $op.attemptCount) '1'
+    Expect-Eq 'emulator-db SQL: исполнений businessKey' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from ext_execution where business_key = '$businessKey'") '1'
+    Expect-Eq 'attemptId backend = attemptId эмулятора' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select attempt_id from ext_delivery_attempt where business_key = '$businessKey'") (Sql 'backend-db' $BackendDbUser $BackendDbName "select attempt_id from task_delivery_attempt where task_id = '$taskId' and outcome = 'ACKNOWLEDGED'")
+    Expect-Eq 'businessKey backend = businessKey эмулятора' (Sql 'backend-db' $BackendDbUser $BackendDbName "select business_key from task where task_id = '$taskId'") $businessKey
+    Expect-Eq 'result outbox эмулятора сохранён (sender выключен)' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from ext_result_dispatch where business_key = '$businessKey' and state = 'PENDING'") '1'
+
+    Step '5c. Потеря ответа после исполнения: новый attemptId, тот же businessKey, одно исполнение'
+    $e = "http://localhost:$($env:EMULATOR_PORT)"
+    $plan = Put-Json "$e/api/control/fault-plan" '{"deliveryMode":"LOSE_RESPONSE_AFTER_EXECUTION","deliveryRemaining":1,"resultMode":"NORMAL","resultRemaining":0,"resultDelayMs":0}'
+    Expect-Eq 'fault plan установлен' ([string] $plan.deliveryMode) 'LOSE_RESPONSE_AFTER_EXECUTION'
+    $lostKey = "$taskKey-lost"
+    $lostId = ((Post-Task $b $lostKey 'verify lost response') -split ' ')[1]
+    $lostOp = Wait-For 'эмулятор исполнил операцию до ACK' { $c = Emulator-Count $lostId; if ($c -and $c.executionCount -eq 1) { $c } } 30
+    Expect-Eq 'backend ещё не получил ACK' (Sql 'backend-db' $BackendDbUser $BackendDbName "select count(*) from task_delivery_attempt where task_id = '$lostId' and outcome = 'ACKNOWLEDGED'") '0'
+    $null = Wait-For 'backend: после повтора DELIVERY_ACCEPTED' { (Task-Status $b $lostId) -eq 'DELIVERY_ACCEPTED' } 90
+    $lostBk = [string] $lostOp.businessKey
+    Expect-Eq 'backend: первая попытка UNKNOWN, затем ACKNOWLEDGED' (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(outcome, ',' order by attempt_number) from task_delivery_attempt where task_id = '$lostId'") 'UNKNOWN,ACKNOWLEDGED'
+    Expect-Eq 'попытки backend и эмулятора совпадают' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(attempt_id::text, ',' order by attempt_id) from ext_delivery_attempt where business_key = '$lostBk'") (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(attempt_id::text, ',' order by attempt_id) from task_delivery_attempt where task_id = '$lostId'")
+    Expect-Eq 'эмулятор: RESPONSE_LOST, затем ACK_SENT' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(response_disposition, ',' order by accept_seq) from ext_delivery_attempt where business_key = '$lostBk'") 'RESPONSE_LOST,ACK_SENT'
+    Expect-Eq 'эмулятор API: executionCount после повтора' ([string] (Emulator-Count $lostId).executionCount) '1'
+    Expect-Eq 'emulator-db: максимум исполнений на businessKey' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select coalesce(max(c), 0) from (select count(*) c from ext_execution group by business_key) x") '1'
     Expect-Eq 'operator POST /api/initiator/tasks' ((Post-Task $b "$taskKey-op" 'operator' 'operator' 'operator-demo') -split ' ')[0] '403'
     Expect-Code 200 'operator GET /api/operator/tasks/{id}/audit' "$b/api/operator/tasks/$taskId/audit" 'operator' 'operator-demo'
 
@@ -226,6 +281,8 @@ function Run-Stack {
     Expect-Eq "роль '$EmulatorDbUser' в backend-db" (Sql 'backend-db' $BackendDbUser $BackendDbName "select count(*) from pg_roles where rolname = '$EmulatorDbUser'") '0'
     Expect-Eq 'таблица demo_user в emulator-db' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select coalesce(to_regclass('public.demo_user')::text, 'absent')") 'absent'
     Expect-Eq 'таблица emulator_setting в backend-db' (Sql 'backend-db' $BackendDbUser $BackendDbName "select coalesce(to_regclass('public.emulator_setting')::text, 'absent')") 'absent'
+    Expect-Eq 'таблица ext_operation в backend-db' (Sql 'backend-db' $BackendDbUser $BackendDbName "select coalesce(to_regclass('public.ext_operation')::text, 'absent')") 'absent'
+    Expect-Eq 'таблица task в emulator-db' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select coalesce(to_regclass('public.task')::text, 'absent')") 'absent'
 
     Step '7. Сохранность данных: restart и down/up без -v'
     $marker = 'verify-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
@@ -233,6 +290,10 @@ function Run-Stack {
     $eInstalled = Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select installed_on from flyway_schema_history where version = '1'"
     Sql 'backend-db' $BackendDbUser $BackendDbName "create table if not exists verify_marker(v text primary key); insert into verify_marker values ('$marker')" | Out-Null
     Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "insert into emulator_setting(setting_key, setting_value) values ('verify.marker', '$marker')" | Out-Null
+    # Fault plan эмулятора (result-режим не влияет на доставку) и внешние операции должны пережить рестарт.
+    $null = Put-Json "$e/api/control/fault-plan" '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"DELAYED","resultRemaining":9,"resultDelayMs":1500}'
+    $emuQuery = "select string_agg(o.business_key||':'||o.state||':'||(select count(*) from ext_execution x where x.business_key = o.business_key)||':'||(select count(*) from ext_delivery_attempt a where a.business_key = o.business_key), ',' order by o.business_key) from ext_operation o"
+    $emuState = Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName $emuQuery
 
     Dc @('restart')
     Dc @('up', '-d', '--wait', '--wait-timeout', '300')
@@ -248,6 +309,10 @@ function Run-Stack {
     Expect-Eq 'backend V1 не переприменялась' (Sql 'backend-db' $BackendDbUser $BackendDbName "select installed_on from flyway_schema_history where version = '1'") $bInstalled
     Expect-Eq 'emulator V1 не переприменялась' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select installed_on from flyway_schema_history where version = '1'") $eInstalled
     Expect-Eq 'повтор submit после down/up' (Post-Task $b $taskKey 'verify smoke') "200 $taskId true"
+    Expect-Eq 'эмулятор: операции, исполнения и попытки после down/up' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName $emuQuery) $emuState
+    $planAfter = Get-Json "$e/api/control/fault-plan"
+    Expect-Eq 'эмулятор: fault plan после down/up' "$($planAfter.resultMode)/$($planAfter.resultRemaining)/$($planAfter.resultDelayMs)" 'DELAYED/9/1500'
+    $null = Invoke-RestMethod -Uri "$e/api/control/fault-plan/reset" -Method Post -TimeoutSec 15
 
     if ($KeepStack) {
         Write-Host "Проверочный стек оставлен: docker compose -p $VerifyProject down -v"
