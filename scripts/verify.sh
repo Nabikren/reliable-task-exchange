@@ -184,8 +184,8 @@ check_health_all() {
 }
 
 check_data() { # check_data <phase>
-  expect_eq "[$1] backend flyway V1..V5" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
-    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true,4:true,5:true"
+  expect_eq "[$1] backend flyway V1..V6" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true,4:true,5:true,6:true"
   expect_eq "[$1] emulator flyway V1..V3" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
     "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
   expect_eq "[$1] backend seed" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \

@@ -77,7 +77,7 @@ class TaskRestartIT {
         assertThat(scalar("select count(*) from task_audit_event")).isEqualTo("1");
         assertThat(scalar("select count(*) from task_outbox where status = 'PENDING'")).isEqualTo("1");
         assertThat(scalar("select string_agg(version, ',' order by installed_rank) from flyway_schema_history"))
-                .isEqualTo("1,2,3,4,5");
+                .isEqualTo("1,2,3,4,5,6");
     }
 
     private static ConfigurableApplicationContext start() {

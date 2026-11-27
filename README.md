@@ -488,7 +488,12 @@ npm run dev                  # Vite dev server :5173, проксирует /back
   `flyway_schema_history`.
 - backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`,
   `V2__tasks_idempotency_audit_outbox.sql`, `V3__delivery_worker_attempts.sql`,
-  `V4__result_inbox_incidents_reconciliation.sql`, `V5__result_arrival_semantics.sql`).
+  `V4__result_inbox_incidents_reconciliation.sql`, `V5__result_arrival_semantics.sql`,
+  `V6__close_legacy_confirmed_incidents.sql`).
+- Обновление существующей базы C05 (V4/V5) до V6: открытые инциденты заданий с уже подтверждённым исполнением,
+  оставшиеся от V4, закрываются как `AUTO_CLOSED`/`EXECUTION_CONFIRMED` (`closed_at = greatest(opened_at,
+  confirmed_at)`) с событием аудита `INCIDENT_AUTO_CLOSED` и признаком `migrationBackfill`; доставка, задание,
+  факт результата и другие состояния инцидентов не меняются.
 - emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`,
   `V2__external_operations_faults_results.sql`, `V3__result_dispatch_parked.sql`).
 - Новые изменения — только новыми файлами `V<N>__<описание>.sql`; применённые миграции не редактируются.
