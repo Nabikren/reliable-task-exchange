@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Полная воспроизводимая проверка этапа C01 (Linux/macOS/WSL/Git Bash).
+# Полная воспроизводимая проверка этапов C01–C02 (Linux/macOS/WSL/Git Bash).
 # Требуется только Docker (+ Compose v2). Java не нужна: Maven выполняется в контейнере JDK 21.
 # Node используется локально, если он есть, иначе — в контейнере node:22.
 #
@@ -51,6 +51,18 @@ expect_code() { # expect_code <expected> <description> <curl args...>
   [ "$got" = "$expected" ] && pass "$desc -> $got" || fail "$desc: ожидался $expected, получен $got"
 }
 expect_eq() { [ "$2" = "$3" ] && pass "$1 = $3" || fail "$1: ожидалось '$3', получено '$2'"; }
+post_task() { # post_task <base-url> <idempotency-key> <title> -> "<http-code> <taskId|-> <Idempotent-Replayed|->"
+  local body headers code id replayed
+  local demo_auth="initiator:initiator-demo" # демо-учётка seed V1, gitleaks:allow
+  body="$(mktemp)"; headers="$(mktemp)"
+  code="$(curl -s -o "$body" -D "$headers" -w '%{http_code}' -u "$demo_auth" \
+    -H "Idempotency-Key: $2" -H 'Content-Type: application/json' \
+    -d "{\"title\": \"$3\", \"description\": \"verify smoke\"}" "$1/api/initiator/tasks")"
+  id="$(grep -o '"taskId":"[^"]*"' "$body" | head -1 | cut -d'"' -f4 || true)"
+  replayed="$(grep -i '^Idempotent-Replayed:' "$headers" | tr -d '\r' | awk '{print $2}' || true)"
+  rm -f "$body" "$headers"
+  echo "$code ${id:--} ${replayed:--}"
+}
 
 # unzip нужен Maven Wrapper (SHA-256 зафиксирован для .zip-дистрибутива Maven).
 MAVEN_IN_CONTAINER="apt-get update -qq && apt-get install -y -qq --no-install-recommends unzip >/dev/null \
@@ -98,8 +110,8 @@ check_health_all() {
 }
 
 check_data() { # check_data <phase>
-  expect_eq "[$1] backend flyway V1" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
-    "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null")" "1:true"
+  expect_eq "[$1] backend flyway V1,V2" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true"
   expect_eq "[$1] emulator flyway V1" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
     "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null")" "1:true"
   expect_eq "[$1] backend seed" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
@@ -124,6 +136,20 @@ run_stack() {
   expect_code 403 "initiator  /api/operator/access-probe" -u initiator:initiator-demo "$b/api/operator/access-probe"
   expect_code 200 "operator   /api/operator/access-probe" -u operator:operator-demo "$b/api/operator/access-probe"
   expect_code 403 "operator   /api/initiator/access-probe" -u operator:operator-demo "$b/api/initiator/access-probe"
+
+  step "5a. Идемпотентное создание задания (C02)"
+  task_key="verify-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  local created task_id
+  created="$(post_task "$b" "$task_key" "verify smoke")"
+  task_id="$(echo "$created" | cut -d' ' -f2)"
+  expect_eq "POST /api/initiator/tasks (новый ключ)" "$(echo "$created" | cut -d' ' -f1,3)" "201 false"
+  expect_eq "повтор того же submit" "$(post_task "$b" "$task_key" "verify smoke")" "200 $task_id true"
+  expect_eq "тот же ключ, другой payload" "$(post_task "$b" "$task_key" "other payload" | cut -d' ' -f1)" "409"
+  expect_eq "task/idempotency/audit/outbox" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select (select count(*) from task where task_id = '$task_id')||'/'||(select count(*) from task_idempotency where task_id = '$task_id')||'/'||(select count(*) from task_audit_event where task_id = '$task_id')||'/'||(select count(*) from task_outbox where task_id = '$task_id' and status = 'PENDING')")" "1/1/1/1"
+  expect_code 403 "operator POST /api/initiator/tasks" -u operator:operator-demo -H "Idempotency-Key: $task_key-op" \
+    -H 'Content-Type: application/json' -d '{"title":"t","description":"d"}' "$b/api/initiator/tasks"
+  expect_code 200 "operator GET /api/operator/tasks/{id}/audit" -u operator:operator-demo "$b/api/operator/tasks/$task_id/audit"
 
   step "6. Изоляция БД: backend <-/-> emulator"
   if dc exec -T backend getent hosts emulator-db >/dev/null 2>&1; then fail "backend разрешает имя emulator-db"; else pass "backend не видит emulator-db в сети"; fi
@@ -160,6 +186,8 @@ run_stack() {
   expect_eq "emulator marker" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "select count(*) from emulator_setting where setting_value = '$marker'")" "1"
   expect_eq "backend V1 не переприменялась" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" "select installed_on from flyway_schema_history where version = '1'")" "$b_installed"
   expect_eq "emulator V1 не переприменялась" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "select installed_on from flyway_schema_history where version = '1'")" "$e_installed"
+  expect_eq "повтор submit после down/up" "$(post_task "http://localhost:$BACKEND_PORT" "$task_key" "verify smoke")" \
+    "200 $task_id true"
 
   if [ "${KEEP_STACK:-0}" = "1" ]; then
     echo "Проверочный стек оставлен: docker compose -p $VERIFY_PROJECT down -v"

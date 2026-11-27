@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Полная воспроизводимая проверка этапа C01 на Windows (PowerShell 5.1+ или 7+).
+  Полная воспроизводимая проверка этапов C01–C02 на Windows (PowerShell 5.1+ или 7+).
 
 .DESCRIPTION
   Требуется только Docker Desktop (Compose v2). Java не нужна: Maven выполняется в контейнере JDK 21.
@@ -101,6 +101,23 @@ function Expect-Code([int] $Expected, [string] $Desc, [string] $Url, [string] $U
 function Expect-Eq([string] $Desc, [string] $Actual, [string] $Expected) {
     if ($Actual -eq $Expected) { Pass "$Desc = $Expected" } else { Fail "${Desc}: ожидалось '$Expected', получено '$Actual'" }
 }
+function Post-Task([string] $BaseUrl, [string] $Key, [string] $Title, [string] $User = 'initiator', [string] $Password = 'initiator-demo') {
+    # Возвращает "<http-code> <taskId|-> <Idempotent-Replayed|->" (только ASCII, без зависимости от кодировки консоли).
+    $token = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("${User}:${Password}"))
+    $headers = @{ 'Authorization' = "Basic $token"; 'Idempotency-Key' = $Key }
+    $body = [Text.Encoding]::UTF8.GetBytes("{`"title`": `"$Title`", `"description`": `"verify smoke`"}")
+    try {
+        $r = Invoke-WebRequest -Uri "$BaseUrl/api/initiator/tasks" -Method Post -Headers $headers -Body $body `
+            -ContentType 'application/json' -UseBasicParsing -TimeoutSec 15
+        $id = ($r.Content | ConvertFrom-Json).task.taskId
+        $replayed = $r.Headers['Idempotent-Replayed']
+        if ($replayed -is [array]) { $replayed = $replayed[0] }
+        return "$([int] $r.StatusCode) $id $replayed"
+    } catch {
+        if ($_.Exception.Response) { return "$([int] $_.Exception.Response.StatusCode) - -" }
+        return '0 - -'
+    }
+}
 
 # unzip нужен Maven Wrapper (SHA-256 зафиксирован для .zip-дистрибутива Maven).
 $MavenInContainer = "apt-get update -qq && apt-get install -y -qq --no-install-recommends unzip >/dev/null && sed -i 's/\r`$//' mvnw && chmod +x mvnw && ./mvnw -B -ntp verify"
@@ -159,7 +176,7 @@ function Check-HealthAll {
 }
 
 function Check-Data([string] $Phase) {
-    Expect-Eq "[$Phase] backend flyway V1" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null") '1:true'
+    Expect-Eq "[$Phase] backend flyway V1,V2" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true'
     Expect-Eq "[$Phase] emulator flyway V1" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null") '1:true'
     Expect-Eq "[$Phase] backend seed" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(username||'/'||role, ',' order by id) from demo_user") 'initiator/INITIATOR,operator/OPERATOR'
     Expect-Eq "[$Phase] emulator seed" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from emulator_setting where setting_key = 'instance.label'") '1'
@@ -182,6 +199,17 @@ function Run-Stack {
     Expect-Code 403 'initiator  /api/operator/access-probe' "$b/api/operator/access-probe" 'initiator' 'initiator-demo'
     Expect-Code 200 'operator   /api/operator/access-probe' "$b/api/operator/access-probe" 'operator' 'operator-demo'
     Expect-Code 403 'operator   /api/initiator/access-probe' "$b/api/initiator/access-probe" 'operator' 'operator-demo'
+
+    Step '5a. Идемпотентное создание задания (C02)'
+    $taskKey = 'verify-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ') + '-' + $PID
+    $created = Post-Task $b $taskKey 'verify smoke'
+    $taskId = ($created -split ' ')[1]
+    Expect-Eq 'POST /api/initiator/tasks (новый ключ)' ((($created -split ' ')[0, 2]) -join ' ') '201 false'
+    Expect-Eq 'повтор того же submit' (Post-Task $b $taskKey 'verify smoke') "200 $taskId true"
+    Expect-Eq 'тот же ключ, другой payload' ((Post-Task $b $taskKey 'other payload') -split ' ')[0] '409'
+    Expect-Eq 'task/idempotency/audit/outbox' (Sql 'backend-db' $BackendDbUser $BackendDbName "select (select count(*) from task where task_id = '$taskId')||'/'||(select count(*) from task_idempotency where task_id = '$taskId')||'/'||(select count(*) from task_audit_event where task_id = '$taskId')||'/'||(select count(*) from task_outbox where task_id = '$taskId' and status = 'PENDING')") '1/1/1/1'
+    Expect-Eq 'operator POST /api/initiator/tasks' ((Post-Task $b "$taskKey-op" 'operator' 'operator' 'operator-demo') -split ' ')[0] '403'
+    Expect-Code 200 'operator GET /api/operator/tasks/{id}/audit' "$b/api/operator/tasks/$taskId/audit" 'operator' 'operator-demo'
 
     Step '6. Изоляция БД: backend <-/-> emulator'
     if (DcProbe @('exec', '-T', 'backend', 'getent', 'hosts', 'emulator-db')) { Fail 'backend разрешает имя emulator-db' } else { Pass 'backend не видит emulator-db в сети' }
@@ -213,6 +241,7 @@ function Run-Stack {
     Expect-Eq 'emulator marker' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from emulator_setting where setting_value = '$marker'") '1'
     Expect-Eq 'backend V1 не переприменялась' (Sql 'backend-db' $BackendDbUser $BackendDbName "select installed_on from flyway_schema_history where version = '1'") $bInstalled
     Expect-Eq 'emulator V1 не переприменялась' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select installed_on from flyway_schema_history where version = '1'") $eInstalled
+    Expect-Eq 'повтор submit после down/up' (Post-Task $b $taskKey 'verify smoke') "200 $taskId true"
 
     if ($KeepStack) {
         Write-Host "Проверочный стек оставлен: docker compose -p $VerifyProject down -v"

@@ -1,0 +1,33 @@
+package com.reliabletaskexchange.backend.task;
+
+import java.time.Instant;
+import java.util.UUID;
+
+/** Строки хранилища заданий (только чтение, без JPA). */
+public final class TaskRecords {
+
+    private TaskRecords() {
+    }
+
+    public record TaskRow(UUID taskId, UUID businessKey, long initiatorId, String initiatorUsername, String title,
+            String description, TaskStatus status, Instant createdAt, Instant updatedAt) {
+    }
+
+    public record IdempotencyRow(int fingerprintVersion, String fingerprint, UUID taskId) {
+    }
+
+    public record AuditEventRow(long eventId, UUID taskId, AuditEventType eventType, Long actorUserId,
+            String actorUsername, String actorRole, Instant occurredAt, String detailsJson) {
+    }
+
+    public record OutboxRow(long outboxId, String messageType, int schemaVersion, OutboxStatus status,
+            Instant availableAt, Instant createdAt) {
+    }
+
+    public record Page<T>(java.util.List<T> items, int page, int size, long totalItems) {
+
+        public int totalPages() {
+            return size == 0 ? 0 : (int) ((totalItems + size - 1) / size);
+        }
+    }
+}

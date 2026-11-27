@@ -6,9 +6,11 @@
 
 ## Статус
 
-**Этап C01 — воспроизводимый каркас.** Два независимых Spring Boot сервиса, React-интерфейс и две
-PostgreSQL БД собираются, мигрируют, проходят базовые тесты и поднимаются одной командой.
-Бизнес-обмен заданиями ещё не реализован (см. «Ограничения этапа C01»).
+**Этап C02 — модель заданий, идемпотентное создание и аудит.** Поверх каркаса C01 (два Spring Boot
+сервиса, React-интерфейс, две PostgreSQL) backend принимает задания инициатора: повтор HTTP-submit с тем же
+`Idempotency-Key` не создаёт дубль, задание, запись идемпотентности, событие аудита и запись outbox будущей
+доставки создаются одной транзакцией. Доставка во внешнюю систему ещё не реализована
+(см. «Ограничения этапа C02»).
 
 ## Структура
 
@@ -86,6 +88,93 @@ curl -u operator:operator-demo   http://localhost:8080/api/operator/access-probe
 curl                             http://localhost:8080/api/me                       # 401
 ```
 
+## API заданий (C02)
+
+Аутентификация — HTTP Basic (демо-учётки выше). Поля и значения enum — английские машинные коды.
+
+| Метод и путь | Роль | Назначение |
+|---|---|---|
+| `POST /api/initiator/tasks` | `INITIATOR` | создать задание (обязателен заголовок `Idempotency-Key`) |
+| `GET /api/initiator/tasks?page=0&size=20` | `INITIATOR` | только собственные задания |
+| `GET /api/initiator/tasks/{taskId}` | `INITIATOR` | собственное задание; чужое или несуществующее — `404` |
+| `GET /api/operator/tasks?page=0&size=20` | `OPERATOR` | все задания (read-only) с `businessKey` и владельцем |
+| `GET /api/operator/tasks/{taskId}` | `OPERATOR` | карточка задания и состояние записи outbox (`delivery`) |
+| `GET /api/operator/tasks/{taskId}/audit` | `OPERATOR` | события аудита в порядке записи |
+
+Аноним получает `401`, чужая роль — `403` (оператор не может создавать задания, инициатор не видит
+`/api/operator/**`).
+
+### Создание и повтор
+
+```bash
+KEY=$(uuidgen)   # PowerShell: $KEY = [guid]::NewGuid()
+AUTH=initiator:initiator-demo   # демо-учётка, gitleaks:allow
+curl -i -u "$AUTH" -H "Idempotency-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"title":"Сверить остатки","description":"Склад №3"}' \
+  http://localhost:8080/api/initiator/tasks        # 201 Created
+# тот же ключ и то же содержимое -> 200 OK, Idempotent-Replayed: true, то же taskId
+# тот же ключ и другое содержимое -> 409, code = IDEMPOTENCY_KEY_REUSED
+# другой ключ и то же содержимое -> 201, новое задание
+```
+
+Ответ создания и повтора:
+
+```http
+HTTP/1.1 201 Created            (повтор: 200 OK)
+Location: http://localhost:8080/api/initiator/tasks/7d0c…
+Idempotent-Replayed: false      (повтор: true)
+
+{"replayed": false,
+ "task": {"taskId": "7d0c…", "title": "Сверить остатки", "description": "Склад №3",
+          "status": "PENDING_DELIVERY", "createdAt": "2026-11-27T09:00:00.123456Z", "updatedAt": "…"}}
+```
+
+Правила:
+
+- `Idempotency-Key` принадлежит инициатору: тот же текст ключа у другого инициатора — независимый ключ.
+  После обрезки пробелов — 1..128 символов видимого ASCII (`0x21..0x7E`), например UUID. Полный ключ не
+  пишется в логи и аудит (только 16-символьная SHA-256 ссылка).
+- Содержимое повтора сравнивается после нормализации: Unicode NFC, CRLF/CR → LF, обрезка пробелов по краям.
+  Отпечаток — SHA-256 версионированной канонизации (`rte.task.create.v1`) с префиксами длины полей.
+- `title` — 1..200 символов (Unicode code points), без управляющих символов; `description` — 1..4000,
+  допустимы переводы строк и табуляция. Строка только из пробелов недопустима.
+- Владелец — только аутентифицированный пользователь; `initiatorId`, `taskId` и прочие лишние поля тела
+  игнорируются.
+- `task_id` и `business_key` — разные случайные UUID; `business_key` виден только оператору.
+  `attempt_id` появится вместе с доставкой.
+- Новое задание имеет состояние `PENDING_DELIVERY`: принято системой и ожидает доставки, не выполнено.
+- Данные и результат повтора хранятся в PostgreSQL и переживают перезапуск.
+
+### Списки
+
+`page` (с 0, по умолчанию 0) и `size` (1..100, по умолчанию 20). Сортировка детерминирована:
+`createdAt desc, taskId desc`. Ответ: `{"items": […], "page": 0, "size": 20, "totalItems": 23, "totalPages": 2}`.
+
+```bash
+curl -u initiator:initiator-demo 'http://localhost:8080/api/initiator/tasks?page=0&size=20'   # gitleaks:allow
+curl -u operator:operator-demo   http://localhost:8080/api/operator/tasks/<taskId>/audit      # gitleaks:allow
+```
+
+### Ошибки
+
+Формат — `application/problem+json` (RFC 9457) с полями `code` и, для валидации, `errors`:
+
+```json
+{"type": "about:blank", "title": "Bad Request", "status": 400, "detail": "Request validation failed",
+ "code": "VALIDATION_FAILED",
+ "errors": [{"field": "Idempotency-Key", "code": "REQUIRED", "message": "Header is required"}]}
+```
+
+| HTTP | `code` | Когда |
+|---|---|---|
+| 400 | `VALIDATION_FAILED` | поля `errors[].code`: `REQUIRED`, `BLANK`, `TOO_LONG`, `INVALID_CHARACTERS`, `OUT_OF_RANGE`, `INVALID_FORMAT` |
+| 400 | `MALFORMED_REQUEST` | тело — не JSON ожидаемой формы |
+| 404 | `TASK_NOT_FOUND` | задания нет или оно принадлежит другому инициатору |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | тот же ключ того же инициатора с другим нормализованным содержимым |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | `Content-Type` не `application/json` |
+| 500 | `INTERNAL_ERROR` | непредвиденная ошибка; транзакция откатывается целиком |
+| 401 / 403 | — | нет аутентификации / не та роль; отвечает Spring Security, формат тела не является контрактом |
+
 ## Тесты и проверки
 
 Полная проверка одной командой (нужен только Docker):
@@ -100,17 +189,33 @@ powershell -ExecutionPolicy Bypass -File scripts\verify.ps1
 scripts/verify.sh
 ```
 
-Шаги (можно запускать по отдельности: `-Steps maven,frontend` / `scripts/verify.sh maven frontend`):
+Шаги можно запускать по отдельности: `scripts/verify.sh maven frontend` или в PowerShell
+`powershell -ExecutionPolicy Bypass -Command "& .\scripts\verify.ps1 -Steps maven,frontend"`
+(при запуске через `-File` список шагов не разбивается на элементы — используйте `-Command`).
 
 1. `config` — `docker compose config -q`;
-2. `maven` — `mvnw verify`: unit/web-slice тесты (Surefire) и Testcontainers smoke-тесты на реальном
+2. `maven` — `mvnw verify`: unit/web-slice тесты (Surefire) и Testcontainers-тесты на реальном
    PostgreSQL 17 для каждой БД (Failsafe, `*IT`). Без локального JDK 21 выполняется в контейнере
    `eclipse-temurin:21` с доступом к Docker socket;
 3. `frontend` — `npm ci`, `npm run typecheck`, `npm test`, `npm run build`;
 4. `stack` — чистый `build`/`up` в **отдельном** Compose-проекте `rte-verify` (порты 13000/18080/18081,
    собственные volume), health всех сервисов и прокси frontend, серверная проверка ролей, изоляция БД
-   (сеть, роли, таблицы), `restart` и `down`/`up` без `-v` с проверкой маркерных записей и неизменной
-   истории Flyway. В конце проверочный стек удаляется вместе со своими volume; рабочий стек не затрагивается.
+   (сеть, роли, таблицы), HTTP-smoke создания задания (`201` → повтор `200` → другой payload `409`,
+   по одной строке task/idempotency/audit/outbox), `restart` и `down`/`up` без `-v` с проверкой маркерных
+   записей, неизменной истории Flyway и повтора submit после перезапуска. В конце проверочный стек удаляется
+   вместе со своими volume; рабочий стек не затрагивается.
+
+Тесты backend для C02 (`backend/src/test/java/.../task`):
+
+| Тест | Что доказывает (на реальном PostgreSQL) |
+|---|---|
+| `TaskApiIT` | `201`/`Location`/владелец из auth; replay без новых строк; `409 IDEMPOTENCY_KEY_REUSED`; разные ключи → разные задания; область ключа по инициатору; валидация и границы длины; видимость только своих, чужое → `404`; `401`/`403`; read-only оператор и аудит; детерминированная пагинация; откат без частичных строк; UPDATE/DELETE/TRUNCATE аудита отвергаются БД |
+| `TaskConcurrencyIT` | 16 одновременных HTTP-запросов с одним ключом → одно задание, один `business_key`, одна outbox-строка, одно `TASK_CREATED`; с разным payload — один `201` и `409` у остальных |
+| `TaskRestartIT` | два независимых запуска приложения над одной БД: replay и конфликт после перезапуска |
+| `TaskSchemaUpgradeIT` | `V2` применяется поверх схемы C01 (только `V1`) без изменения её данных и истории |
+| `TaskInputValidatorTest`, `RequestFingerprintTest` | нормализация, границы, однозначность канонизации |
+
+Только backend: `mvnw.cmd -pl backend -am verify` (Windows) / `./mvnw -pl backend -am verify`.
 
 Лог каждого запуска — `.verify/verify-<UTC>.log`, итог — `.verify/last-result.txt`.
 
@@ -127,7 +232,8 @@ npm run dev                  # Vite dev server :5173, проксирует /back
 
 - Flyway применяется автоматически при старте каждого сервиса, каждый — к своей БД и со своей
   `flyway_schema_history`.
-- backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`).
+- backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`,
+  `V2__tasks_idempotency_audit_outbox.sql`).
 - emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`).
 - Новые изменения — только новыми файлами `V<N>__<описание>.sql`; применённые миграции не редактируются.
 - Hibernate работает в режиме `ddl-auto=validate`: схема меняется только миграциями.
@@ -144,9 +250,16 @@ docker compose up -d --wait   # повторный запуск с теми же
 `docker compose down -v` **удаляет** volume `backend-db-data` и `emulator-db-data` со всеми данными.
 Используйте только для намеренного сброса.
 
-## Ограничения этапа C01
+## Ограничения этапа C02
 
-- Бизнес-обмен (создание заданий, outbox/inbox, доставка, результаты, reconciliation) не реализован.
+- Задания создаются и ставятся в outbox (`PENDING`), но **не доставляются**: worker доставки, попытки
+  (`attempt_id`), повторы с backoff, входящие результаты (inbox), reconciliation и операторские действия
+  («Считать выполненным», ручной повтор) — следующие этапы. Состояние нового задания всегда `PENDING_DELIVERY`.
+- Владелец задания привязан к `demo_user`; реальная схема пользователей появится вместе со способом входа.
+- Записи идемпотентности хранятся бессрочно (политика срока хранения ключей не определена).
+- Списки используют offset-пагинацию: детерминирована при неизменных данных; при одновременных вставках
+  новые задания сдвигают страницы (keyset-пагинация — при необходимости на этапе производительности).
+- Frontend не показывает задания: API доступен через HTTP (curl, тесты).
 - Эмулятор не имеет fault modes и бизнес-исполнения; есть только сохраняемая конфигурация.
 - Разделы UI «Мои задания» и «Оператор» — заготовки без данных; вход в UI не реализован.
 - Аутентификация — демонстрационная HTTP Basic для серверной проверки ролей; способ входа для UI

@@ -30,11 +30,12 @@ class BackendMigrationIT {
     private MockMvc mvc;
 
     @Test
-    void flywayAppliedV1Successfully() {
+    void flywayAppliedAllMigrationsSuccessfully() {
         List<Map<String, Object>> history = jdbc.queryForList(
                 "select version, success from flyway_schema_history where version is not null order by installed_rank");
-        assertThat(history).hasSize(1);
-        assertThat(history.getFirst()).containsEntry("version", "1").containsEntry("success", true);
+        assertThat(history).hasSize(2);
+        assertThat(history.get(0)).containsEntry("version", "1").containsEntry("success", true);
+        assertThat(history.get(1)).containsEntry("version", "2").containsEntry("success", true);
     }
 
     @Test
@@ -60,7 +61,8 @@ class BackendMigrationIT {
         List<String> tables = jdbc.queryForList(
                 "select table_name from information_schema.tables where table_schema = 'public' order by table_name",
                 String.class);
-        assertThat(tables).containsExactly("demo_user", "flyway_schema_history");
+        assertThat(tables).containsExactly("demo_user", "flyway_schema_history", "task", "task_audit_event",
+                "task_idempotency", "task_outbox");
     }
 
     @Test
