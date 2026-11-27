@@ -1,4 +1,4 @@
-# Архитектура (этапы C01–C02)
+# Архитектура (этапы C01–C03)
 
 Каркас состоит из двух независимых Spring Boot сервисов, React-интерфейса и двух PostgreSQL. Каждый
 сервис владеет только своей БД и своей историей миграций Flyway. Взаимодействие между backend и эмулятором
@@ -27,8 +27,8 @@ flowchart LR
     user -->|"/"| fe
     fe -->|"/backend/* → proxy"| be
     fe -->|"/emulator/* → proxy"| em
-    be -.->|"будущая доставка заданий (HTTP)"| em
-    be -->|"JDBC, Flyway: demo_user, task, task_idempotency,<br/>task_audit_event, task_outbox"| bdb
+    be -.->|"доставка POST /api/external/tasks<br/>(worker выключен до C04)"| em
+    be -->|"JDBC, Flyway: demo_user, task, task_idempotency,<br/>task_audit_event, task_outbox,<br/>task_delivery_attempt, task_operator_action"| bdb
     em -->|"JDBC, Flyway: emulator_setting"| edb
 
     be x--x|"нет сети и нет учётных данных"| edb
@@ -65,12 +65,15 @@ flowchart LR
 - Роли `INITIATOR` и `OPERATOR` проверяются сервером: `/api/initiator/**` и `/api/operator/**`.
   На этапе C01 — stateless HTTP Basic по BCrypt-хешам из таблицы `demo_user`. Демо-учётки работают
   только при явном `RTE_DEMO_USERS_ENABLED=true` (по умолчанию выключены).
-- Логи — структурированный JSON (встроенный structured logging Spring Boot, формат ECS по умолчанию).
+- Логи — структурированный JSON (встроенный structured logging Spring Boot, формат ECS по умолчанию;
+  переопределяется только `RTE_LOG_FORMAT`, общая переменная `LOG_FORMAT` не читается).
 - Время: колонки `timestamptz`, `hibernate.jdbc.time_zone=UTC`, JVM `-Duser.timezone=UTC`, `Clock.systemUTC()`.
   Enum и поля API — английские машинные коды; русские подписи живут только во frontend.
 
 - C02: API заданий `/api/initiator/tasks` (создание, свои задания) и read-only `/api/operator/tasks`
   (все задания, состояние outbox, аудит). Ошибки — `application/problem+json` с полем `code`.
+- C03: outbox worker доставки во внешний сервис, история попыток `/api/operator/tasks/{id}/attempts` и
+  ручной повтор `/api/operator/tasks/{id}/retry` (см. «Доставка outbox»).
 
 ### Данные заданий backend (C02, миграция `V2`)
 
@@ -107,8 +110,71 @@ PostgreSQL), поэтому ответ создания совпадает с п
 5. Commit; отложенный FK проверяет связь ключа с заданием. Любая ошибка откатывает все четыре записи —
    ключ не «сгорает».
 
-Worker доставки, попытки (`attempt_id`), входящие результаты и операторские действия появятся на
-следующих этапах; на C02 outbox только наполняется.
+Создание задания ничего не отправляет: доставку выполняет worker (ниже).
+
+### Доставка outbox (C03, миграция `V3`)
+
+Контракт внешнего сервиса — [external-api.md](external-api.md). Решения — ADR-009 в [decisions.md](decisions.md).
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: создание задания (C02)
+    PENDING --> IN_PROGRESS: claim (lease token, owner, deadline) + новая попытка
+    IN_PROGRESS --> ACKNOWLEDGED: корректный 202 (CAS)
+    IN_PROGRESS --> PENDING: временная / UNKNOWN ошибка, available_at = now + backoff (CAS)
+    IN_PROGRESS --> PARKED: 400/409/422 или нарушение протокола (CAS)
+    IN_PROGRESS --> PENDING: lease истекла → попытка ABANDONED_UNKNOWN
+    PARKED --> PENDING: ручной повтор оператора (MANUAL)
+    PENDING --> PENDING: ручной повтор — available_at = now
+    ACKNOWLEDGED --> [*]
+```
+
+| Outbox | Задание | Смысл |
+|---|---|---|
+| `PENDING`, `IN_PROGRESS` | `PENDING_DELIVERY` | ожидание, отправка или повтор после временной ошибки |
+| `ACKNOWLEDGED` | `DELIVERY_ACCEPTED` | внешний сервис подтвердил приём (не исполнение) |
+| `PARKED` | `DELIVERY_PROBLEM` | нужен оператор |
+
+Новые таблицы и поля:
+
+- `task_outbox`: `lease_token` (unique), `locked_by`, `locked_until`, `attempt_count`, `manual_retry_pending`,
+  `last_error_code`/`last_error_detail` (код и короткое описание backend, не тело ответа), `acknowledged_at`,
+  `updated_at`. Check-ограничения: lease полная ровно в `IN_PROGRESS`; `acknowledged_at` ровно в `ACKNOWLEDGED`.
+  Индексы: готовые `(available_at, outbox_id) where PENDING`, истёкшие lease `(locked_until, outbox_id) where IN_PROGRESS`.
+- `task_delivery_attempt`: `attempt_id` (PK), `outbox_id`, `task_id`+`business_key` (FK на `task`),
+  `attempt_number` (unique в задании), `trigger_type` `AUTOMATIC|MANUAL`, `outcome`, `lease_token` (unique),
+  `worker_id`, `started_at`/`finished_at`, `http_status`, `error_code`/`error_detail`. Не более одной
+  открытой попытки на outbox (частичный unique). Триггер разрешает только однократное завершение
+  `IN_PROGRESS → итог`, не меняя идентичность; `DELETE`/`TRUNCATE` запрещены.
+- `task_operator_action`: `(operator_id, idempotency_key)` → задание, отпечаток (задание + причина),
+  причина, предыдущее состояние, время.
+- `task_audit_event`: события `DELIVERY_ATTEMPT_STARTED`, `DELIVERY_ACKNOWLEDGED`, `DELIVERY_RETRY_SCHEDULED`,
+  `DELIVERY_PARKED`, `DELIVERY_LEASE_RECOVERED` (actor `SYSTEM`) и `MANUAL_RETRY_REQUESTED` (actor — оператор).
+
+#### Транзакционные границы worker
+
+Один тик `DeliveryWorker` (без собственной транзакции):
+
+1. **Восстановление** (транзакция): `IN_PROGRESS` с `locked_until < now` → `for update skip locked`; открытая
+   попытка этой lease → `ABANDONED_UNKNOWN`; outbox → `PENDING`, `available_at = now + backoff`; аудит
+   `DELIVERY_LEASE_RECOVERED`.
+2. **Захват одной записи** (транзакция): `PENDING` с `available_at <= now`, `order by available_at, outbox_id
+   limit 1 for update skip locked`; outbox → `IN_PROGRESS` с новым `lease_token`, `locked_by`,
+   `locked_until = now + lease`; новая попытка (новый `attempt_id`, номер `attempt_count + 1`,
+   `MANUAL`, если был запрошен ручной повтор); аудит `DELIVERY_ATTEMPT_STARTED`. Commit.
+3. **HTTP-вызов вне транзакции** (таймауты connect + request меньше lease — проверяется при старте).
+4. **Завершение** (транзакция): `update task_outbox … where outbox_id = ? and lease_token = ? and status =
+   'IN_PROGRESS'` — 0 строк означает устаревшую lease, транзакция откатывается без изменений; иначе попытка
+   получает итог, задание — статус, пишется аудит.
+5. Повторять 2–4, пока не обработано `batch-size` записей или нет готовых.
+
+Захват по одной записи держит lease ровно на один HTTP-вызов. Несколько экземпляров backend безопасны:
+`SKIP LOCKED` не даёт двум worker взять одну строку, CAS не даёт устаревшему ответу что-то переписать.
+Ручной повтор берёт `select … for update` той же строки outbox, поэтому сериализуется с захватом.
+
+Планировщик (`DeliveryScheduler`) — один поток с фиксированной паузой `poll-interval`; при остановке
+приложения текущая запись дорабатывается (HTTP ограничен таймаутами), новые тики не стартуют. Создаётся только
+при `RTE_DELIVERY_ENABLED=true`.
 
 ### emulator
 
@@ -124,7 +190,7 @@ Worker доставки, попытки (`attempt_id`), входящие рез�
   (по умолчанию относительные `/backend` и `/emulator`, их проксирует nginx; в dev — Vite).
 - Адреса upstream для nginx задаются переменными окружения контейнера `BACKEND_UPSTREAM` / `EMULATOR_UPSTREAM`.
 
-## Будущее развитие (вне C01–C02)
+## Будущее развитие (вне C01–C03)
 
-Worker доставки и inbox, fault modes эмулятора, reconciliation и операторские сценарии описаны в
+Эмулятор с контрактом v1 и fault modes (C04), inbox результатов, reconciliation и «Считать выполненным» описаны в
 [requirements.md](requirements.md) и [decisions.md](decisions.md) и добавляются следующими задачами.

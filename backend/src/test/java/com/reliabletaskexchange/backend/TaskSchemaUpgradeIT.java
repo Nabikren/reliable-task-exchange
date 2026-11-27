@@ -32,7 +32,7 @@ class TaskSchemaUpgradeIT {
         // Данные, появившиеся на C01 после установки.
         execute("update demo_user set display_name = 'Изменено на C01' where username = 'operator'");
 
-        MigrateResult upgrade = flyway(null).migrate();
+        MigrateResult upgrade = flyway("2").migrate();
 
         assertThat(upgrade.migrationsExecuted).isEqualTo(1);
         assertThat(upgrade.targetSchemaVersion).isEqualTo("2");
@@ -67,7 +67,7 @@ class TaskSchemaUpgradeIT {
                 values (2, 'k', 1, repeat('a', 64), '00000000-0000-0000-0000-000000000001', now())"""))
                 .hasMessageContaining("task_idempotency_task_fk");
 
-        assertThat(flyway(null).migrate().migrationsExecuted).isZero();
+        assertThat(flyway("2").migrate().migrationsExecuted).isZero();
     }
 
     private static Flyway flyway(String target) {

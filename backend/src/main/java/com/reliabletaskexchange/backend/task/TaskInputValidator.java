@@ -43,7 +43,7 @@ public final class TaskInputValidator {
         return new ValidatedCreate(key, new TaskInput(title, description));
     }
 
-    private static String validateKey(String raw, List<FieldViolation> violations) {
+    public static String validateKey(String raw, List<FieldViolation> violations) {
         if (raw == null) {
             violations.add(new FieldViolation(KEY_FIELD, "REQUIRED", "Header is required"));
             return null;
@@ -68,7 +68,7 @@ public final class TaskInputValidator {
         return key;
     }
 
-    private static String validateText(String field, String raw, int maxLength, boolean multiline,
+    public static String validateText(String field, String raw, int maxLength, boolean multiline,
             List<FieldViolation> violations) {
         if (raw == null) {
             violations.add(new FieldViolation(field, "REQUIRED", "Field is required"));

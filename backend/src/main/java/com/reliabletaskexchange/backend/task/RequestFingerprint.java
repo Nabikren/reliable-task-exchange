@@ -31,6 +31,17 @@ public final class RequestFingerprint {
         return sha256Hex(canonical);
     }
 
+    /**
+     * Отпечаток ручного повтора оператора, версия 1: SHA-256 от
+     * {@code "rte.operator.retry.v1\n" + taskId + "\n" + len(reason) + ":" + reason}.
+     */
+    public static String operatorRetry(int version, java.util.UUID taskId, String normalizedReason) {
+        if (version != 1) {
+            throw new IllegalArgumentException("Unsupported fingerprint version: " + version);
+        }
+        return sha256Hex("rte.operator.retry.v1\n" + taskId + "\n" + field(normalizedReason));
+    }
+
     /** Короткая безопасная ссылка на значение для логов и аудита (не раскрывает исходный ключ). */
     public static String reference(String value) {
         return sha256Hex("rte.ref\n" + value).substring(0, 16);

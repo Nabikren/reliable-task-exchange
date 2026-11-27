@@ -119,14 +119,15 @@ public class TaskRepository {
     public void insertDeliveryOutbox(UUID taskId, int schemaVersion, Instant availableAt, Instant now) {
         jdbc.sql("""
                 insert into task_outbox
-                    (task_id, business_key, message_type, schema_version, payload, status, available_at, created_at)
+                    (task_id, business_key, message_type, schema_version, payload, status, available_at, created_at,
+                     updated_at)
                 select t.task_id, t.business_key, 'TASK_DELIVERY', :schemaVersion,
                        jsonb_build_object('schemaVersion', cast(:schemaVersion as integer),
                                           'taskId', t.task_id::text,
                                           'businessKey', t.business_key::text,
                                           'title', t.title,
                                           'description', t.description),
-                       :status, :availableAt, :now
+                       :status, :availableAt, :now, :now
                 from task t where t.task_id = :taskId
                 """)
                 .param("taskId", taskId)
@@ -208,7 +209,8 @@ public class TaskRepository {
 
     public Optional<OutboxRow> findOutbox(UUID taskId) {
         return jdbc.sql("""
-                select outbox_id, message_type, schema_version, status, available_at, created_at
+                select outbox_id, message_type, schema_version, status, available_at, created_at, updated_at,
+                       attempt_count, locked_until, last_error_code, last_error_detail, acknowledged_at
                 from task_outbox where task_id = :taskId
                 """)
                 .param("taskId", taskId)
@@ -218,7 +220,13 @@ public class TaskRepository {
                         rs.getInt("schema_version"),
                         OutboxStatus.valueOf(rs.getString("status")),
                         instant(rs, "available_at"),
-                        instant(rs, "created_at")))
+                        instant(rs, "created_at"),
+                        instant(rs, "updated_at"),
+                        rs.getInt("attempt_count"),
+                        nullableInstant(rs, "locked_until"),
+                        rs.getString("last_error_code"),
+                        rs.getString("last_error_detail"),
+                        nullableInstant(rs, "acknowledged_at")))
                 .optional();
     }
 
@@ -228,5 +236,10 @@ public class TaskRepository {
 
     private static Instant instant(ResultSet rs, String column) throws SQLException {
         return rs.getObject(column, OffsetDateTime.class).toInstant();
+    }
+
+    private static Instant nullableInstant(ResultSet rs, String column) throws SQLException {
+        OffsetDateTime value = rs.getObject(column, OffsetDateTime.class);
+        return value == null ? null : value.toInstant();
     }
 }

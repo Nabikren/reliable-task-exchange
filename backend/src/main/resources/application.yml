@@ -37,9 +37,24 @@ management:
 logging:
   structured:
     format:
-      console: ${LOG_FORMAT:ecs}
+      console: ${RTE_LOG_FORMAT:ecs}
 
 rte:
   security:
     demo-users:
       enabled: ${RTE_DEMO_USERS_ENABLED:false}
+  # Outbox worker доставки во внешний сервис (C03). Выключен по умолчанию: эмулятор с контрактом
+  # POST /api/external/tasks появится на этапе C04. Длительности — ISO-8601 или 500ms / 5s / 1m.
+  delivery:
+    enabled: ${RTE_DELIVERY_ENABLED:false}
+    external-base-url: ${RTE_DELIVERY_EXTERNAL_BASE_URL:http://localhost:8081}
+    worker-id: ${RTE_DELIVERY_WORKER_ID:}
+    poll-interval: ${RTE_DELIVERY_POLL_INTERVAL:1s}
+    batch-size: ${RTE_DELIVERY_BATCH_SIZE:10}
+    lease-duration: ${RTE_DELIVERY_LEASE_DURATION:30s}
+    connect-timeout: ${RTE_DELIVERY_CONNECT_TIMEOUT:2s}
+    request-timeout: ${RTE_DELIVERY_REQUEST_TIMEOUT:10s}
+    backoff:
+      base: ${RTE_DELIVERY_BACKOFF_BASE:1s}
+      cap: ${RTE_DELIVERY_BACKOFF_CAP:5m}
+      jitter-ratio: ${RTE_DELIVERY_BACKOFF_JITTER_RATIO:0.5}

@@ -37,4 +37,4 @@ management:
 logging:
   structured:
     format:
-      console: ${LOG_FORMAT:ecs}
+      console: ${RTE_LOG_FORMAT:ecs}

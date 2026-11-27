@@ -50,12 +50,15 @@ public final class TaskViews {
         }
     }
 
+    /** Состояние outbox для оператора. Lease token и payload не раскрываются. */
     public record DeliveryView(long outboxId, String messageType, int schemaVersion, OutboxStatus status,
-            Instant availableAt, Instant createdAt) {
+            Instant availableAt, int attemptCount, Instant lockedUntil, String lastErrorCode, String lastErrorDetail,
+            Instant acknowledgedAt, Instant createdAt, Instant updatedAt) {
 
         static DeliveryView of(OutboxRow row) {
             return new DeliveryView(row.outboxId(), row.messageType(), row.schemaVersion(), row.status(),
-                    row.availableAt(), row.createdAt());
+                    row.availableAt(), row.attemptCount(), row.lockedUntil(), row.lastErrorCode(),
+                    row.lastErrorDetail(), row.acknowledgedAt(), row.createdAt(), row.updatedAt());
         }
     }
 

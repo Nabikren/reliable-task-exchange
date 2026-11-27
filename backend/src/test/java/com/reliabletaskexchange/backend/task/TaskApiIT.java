@@ -435,8 +435,8 @@ class TaskApiIT {
                 where table_schema = 'public' and data_type = 'timestamp with time zone'
                   and table_name in ('task', 'task_idempotency', 'task_audit_event', 'task_outbox')""", Long.class);
         // task.created_at/updated_at, task_idempotency.created_at, task_audit_event.occurred_at,
-        // task_outbox.available_at/created_at
-        assertThat(tz).isEqualTo(6);
+        // task_outbox.available_at/created_at (+ C03: locked_until/acknowledged_at/updated_at)
+        assertThat(tz).isEqualTo(9);
     }
 
     // --- helpers -------------------------------------------------------------------------------------

@@ -77,7 +77,7 @@ class TaskRestartIT {
         assertThat(scalar("select count(*) from task_audit_event")).isEqualTo("1");
         assertThat(scalar("select count(*) from task_outbox where status = 'PENDING'")).isEqualTo("1");
         assertThat(scalar("select string_agg(version, ',' order by installed_rank) from flyway_schema_history"))
-                .isEqualTo("1,2");
+                .isEqualTo("1,2,3");
     }
 
     private static ConfigurableApplicationContext start() {
@@ -87,7 +87,10 @@ class TaskRestartIT {
                 "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
                 "--spring.datasource.username=" + POSTGRES.getUsername(),
                 "--spring.datasource.password=" + POSTGRES.getPassword(),
-                "--rte.security.demo-users.enabled=true");
+                "--rte.security.demo-users.enabled=true",
+                // R02-P2-001: посторонняя общая переменная LOG_FORMAT (значение, которое Spring Boot не знает)
+                // больше не влияет на запуск — формат логов задаёт только RTE_LOG_FORMAT.
+                "--LOG_FORMAT=json");
     }
 
     private static int port(ConfigurableApplicationContext context) {

@@ -21,7 +21,8 @@ public final class TaskRecords {
     }
 
     public record OutboxRow(long outboxId, String messageType, int schemaVersion, OutboxStatus status,
-            Instant availableAt, Instant createdAt) {
+            Instant availableAt, Instant createdAt, Instant updatedAt, int attemptCount, Instant lockedUntil,
+            String lastErrorCode, String lastErrorDetail, Instant acknowledgedAt) {
     }
 
     public record Page<T>(java.util.List<T> items, int page, int size, long totalItems) {

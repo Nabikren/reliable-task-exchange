@@ -24,6 +24,9 @@ echo "RUNNING $(date -u +%FT%TZ)" > "$RESULT_FILE"
 JDK_IMAGE="eclipse-temurin:21.0.13.1_2-jdk-noble"
 NODE_IMAGE="node:22.22-alpine"
 VERIFY_PROJECT="${VERIFY_PROJECT:-rte-verify}"
+# R02-P2-001: посторонняя общая переменная LOG_FORMAT (значение, неизвестное Spring Boot) не должна влиять ни на
+# Maven-тесты, ни на Compose. Проект читает только RTE_LOG_FORMAT, поэтому проверки идут с враждебным значением.
+export LOG_FORMAT=json
 export FRONTEND_PORT="${VERIFY_FRONTEND_PORT:-13000}"
 export BACKEND_PORT="${VERIFY_BACKEND_PORT:-18080}"
 export EMULATOR_PORT="${VERIFY_EMULATOR_PORT:-18081}"
@@ -110,8 +113,8 @@ check_health_all() {
 }
 
 check_data() { # check_data <phase>
-  expect_eq "[$1] backend flyway V1,V2" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
-    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true"
+  expect_eq "[$1] backend flyway V1..V3" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
   expect_eq "[$1] emulator flyway V1" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
     "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null")" "1:true"
   expect_eq "[$1] backend seed" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
@@ -147,6 +150,9 @@ run_stack() {
   expect_eq "тот же ключ, другой payload" "$(post_task "$b" "$task_key" "other payload" | cut -d' ' -f1)" "409"
   expect_eq "task/idempotency/audit/outbox" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
     "select (select count(*) from task where task_id = '$task_id')||'/'||(select count(*) from task_idempotency where task_id = '$task_id')||'/'||(select count(*) from task_audit_event where task_id = '$task_id')||'/'||(select count(*) from task_outbox where task_id = '$task_id' and status = 'PENDING')")" "1/1/1/1"
+  # C03: worker в обычном Compose выключен до появления эмулятора C04 — попыток доставки нет.
+  expect_eq "worker выключен: попыток доставки нет" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME"     "select count(*) from task_delivery_attempt")" "0"
+  expect_code 200 "operator GET /api/operator/tasks/{id}/attempts" -u operator:operator-demo "$b/api/operator/tasks/$task_id/attempts"
   expect_code 403 "operator POST /api/initiator/tasks" -u operator:operator-demo -H "Idempotency-Key: $task_key-op" \
     -H 'Content-Type: application/json' -d '{"title":"t","description":"d"}' "$b/api/initiator/tasks"
   expect_code 200 "operator GET /api/operator/tasks/{id}/audit" -u operator:operator-demo "$b/api/operator/tasks/$task_id/audit"

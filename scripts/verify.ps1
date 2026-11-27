@@ -33,6 +33,9 @@ Set-Content -Path $ResultFile -Value "RUNNING $(Get-Date -Format o)" -Encoding U
 $JdkImage = 'eclipse-temurin:21.0.13.1_2-jdk-noble'
 $NodeImage = 'node:22.22-alpine'
 $VerifyProject = if ($env:VERIFY_PROJECT) { $env:VERIFY_PROJECT } else { 'rte-verify' }
+# R02-P2-001: посторонняя общая переменная LOG_FORMAT (значение, неизвестное Spring Boot) не должна влиять ни на
+# Maven-тесты, ни на Compose. Проект читает только RTE_LOG_FORMAT, поэтому проверки идут с враждебным значением.
+$env:LOG_FORMAT = 'json'
 $env:FRONTEND_PORT = if ($env:VERIFY_FRONTEND_PORT) { $env:VERIFY_FRONTEND_PORT } else { '13000' }
 $env:BACKEND_PORT = if ($env:VERIFY_BACKEND_PORT) { $env:VERIFY_BACKEND_PORT } else { '18080' }
 $env:EMULATOR_PORT = if ($env:VERIFY_EMULATOR_PORT) { $env:VERIFY_EMULATOR_PORT } else { '18081' }
@@ -176,7 +179,7 @@ function Check-HealthAll {
 }
 
 function Check-Data([string] $Phase) {
-    Expect-Eq "[$Phase] backend flyway V1,V2" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true'
+    Expect-Eq "[$Phase] backend flyway V1..V3" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true'
     Expect-Eq "[$Phase] emulator flyway V1" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',') from flyway_schema_history where version is not null") '1:true'
     Expect-Eq "[$Phase] backend seed" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(username||'/'||role, ',' order by id) from demo_user") 'initiator/INITIATOR,operator/OPERATOR'
     Expect-Eq "[$Phase] emulator seed" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from emulator_setting where setting_key = 'instance.label'") '1'
@@ -208,6 +211,9 @@ function Run-Stack {
     Expect-Eq 'повтор того же submit' (Post-Task $b $taskKey 'verify smoke') "200 $taskId true"
     Expect-Eq 'тот же ключ, другой payload' ((Post-Task $b $taskKey 'other payload') -split ' ')[0] '409'
     Expect-Eq 'task/idempotency/audit/outbox' (Sql 'backend-db' $BackendDbUser $BackendDbName "select (select count(*) from task where task_id = '$taskId')||'/'||(select count(*) from task_idempotency where task_id = '$taskId')||'/'||(select count(*) from task_audit_event where task_id = '$taskId')||'/'||(select count(*) from task_outbox where task_id = '$taskId' and status = 'PENDING')") '1/1/1/1'
+    # C03: worker в обычном Compose выключен до появления эмулятора C04 — попыток доставки нет.
+    Expect-Eq 'worker выключен: попыток доставки нет' (Sql 'backend-db' $BackendDbUser $BackendDbName "select count(*) from task_delivery_attempt") '0'
+    Expect-Code 200 'operator GET /api/operator/tasks/{id}/attempts' "$b/api/operator/tasks/$taskId/attempts" 'operator' 'operator-demo'
     Expect-Eq 'operator POST /api/initiator/tasks' ((Post-Task $b "$taskKey-op" 'operator' 'operator' 'operator-demo') -split ' ')[0] '403'
     Expect-Code 200 'operator GET /api/operator/tasks/{id}/audit' "$b/api/operator/tasks/$taskId/audit" 'operator' 'operator-demo'
 

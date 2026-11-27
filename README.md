@@ -6,11 +6,12 @@
 
 ## Статус
 
-**Этап C02 — модель заданий, идемпотентное создание и аудит.** Поверх каркаса C01 (два Spring Boot
-сервиса, React-интерфейс, две PostgreSQL) backend принимает задания инициатора: повтор HTTP-submit с тем же
-`Idempotency-Key` не создаёт дубль, задание, запись идемпотентности, событие аудита и запись outbox будущей
-доставки создаются одной транзакцией. Доставка во внешнюю систему ещё не реализована
-(см. «Ограничения этапа C02»).
+**Этап C03 — outbox worker, попытки доставки и автоматические повторы.** Поверх каркаса C01 и модели
+заданий C02 (идемпотентное создание, аудит, outbox в одной транзакции) backend умеет надёжно доставлять
+задание во внешний HTTP-сервис: lease и `FOR UPDATE SKIP LOCKED`, новый `attempt_id` на каждую отправку,
+бесконечные повторы временных ошибок с capped exponential backoff, parking содержательных отказов,
+восстановление после падения и ручной повтор оператора. Эмулятор с контрактом доставки появится в C04,
+поэтому в обычном Compose worker **выключен** (см. «Ограничения этапа C03»).
 
 ## Структура
 
@@ -100,6 +101,8 @@ curl                             http://localhost:8080/api/me                   
 | `GET /api/operator/tasks?page=0&size=20` | `OPERATOR` | все задания (read-only) с `businessKey` и владельцем |
 | `GET /api/operator/tasks/{taskId}` | `OPERATOR` | карточка задания и состояние записи outbox (`delivery`) |
 | `GET /api/operator/tasks/{taskId}/audit` | `OPERATOR` | события аудита в порядке записи |
+| `GET /api/operator/tasks/{taskId}/attempts` | `OPERATOR` | история попыток доставки (C03) |
+| `POST /api/operator/tasks/{taskId}/retry` | `OPERATOR` | ручной повтор доставки (C03; обязателен `Idempotency-Key`) |
 
 Аноним получает `401`, чужая роль — `403` (оператор не может создавать задания, инициатор не видит
 `/api/operator/**`).
@@ -171,9 +174,76 @@ curl -u operator:operator-demo   http://localhost:8080/api/operator/tasks/<taskI
 | 400 | `MALFORMED_REQUEST` | тело — не JSON ожидаемой формы |
 | 404 | `TASK_NOT_FOUND` | задания нет или оно принадлежит другому инициатору |
 | 409 | `IDEMPOTENCY_KEY_REUSED` | тот же ключ того же инициатора с другим нормализованным содержимым |
+| 409 | `OPERATOR_ACTION_KEY_REUSED` | тот же ключ того же оператора для другого задания или с другой причиной |
+| 409 | `DELIVERY_IN_PROGRESS` | ручной повтор во время выполняющейся попытки доставки |
+| 409 | `DELIVERY_ALREADY_ACCEPTED` | ручной повтор после подтверждённого приёма внешним сервисом |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | `Content-Type` не `application/json` |
 | 500 | `INTERNAL_ERROR` | непредвиденная ошибка; транзакция откатывается целиком |
 | 401 / 403 | — | нет аутентификации / не та роль; отвечает Spring Security, формат тела не является контрактом |
+
+## Доставка во внешний сервис (C03)
+
+Контракт, который обязан реализовать внешний сервис (и эмулятор C04): [docs/external-api.md](docs/external-api.md).
+Кратко: `POST /api/external/tasks` с `schemaVersion`, `taskId`, `businessKey`, `attemptId`, `title`,
+`description`; успех — только `202` с `{"accepted": true, "businessKey": …, "attemptId": …}` текущей попытки.
+
+### Состояния
+
+| Задание (`status`) | Outbox (`delivery.status`) | Значение |
+|---|---|---|
+| `PENDING_DELIVERY` | `PENDING` / `IN_PROGRESS` | ожидает отправки, отправляется или повторяется после временной ошибки |
+| `DELIVERY_ACCEPTED` | `ACKNOWLEDGED` | внешний сервис подтвердил **приём**; это не выполнение и не попадает в отчёт о выполнении |
+| `DELIVERY_PROBLEM` | `PARKED` | содержательный отказ или нарушение протокола; нужен оператор |
+
+### Повторы
+
+- Отказ/таймаут соединения, `408`, `425`, `429`, `5xx`, таймаут ответа и обрыв после отправки — автоматический
+  повтор **без лимита числа попыток**: задержка `min(cap, base·2^(n−1))`, уменьшенная jitter до `jitter-ratio`.
+- `400`, `409`, `422` и любые нарушения контракта (не `202`, пустое/неразбираемое тело, чужие
+  `businessKey`/`attemptId`) — parking без автоматических повторов.
+- Каждая фактическая отправка — новая строка попытки и новый `attemptId`; `businessKey` один на все попытки.
+- Если процесс упал во время попытки, после истечения lease попытка становится `ABANDONED_UNKNOWN`, запись
+  возвращается в очередь и отправляется снова с новым `attemptId`. `ACKNOWLEDGED` не переотправляется никогда.
+
+### Ручной повтор
+
+```bash
+OP=operator:operator-demo   # демо-учётка, gitleaks:allow
+curl -i -u "$OP" -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json'   -d '{"reason":"Партнёр исправил справочник"}'   http://localhost:8080/api/operator/tasks/<taskId>/retry      # 202 Accepted
+curl -u "$OP" http://localhost:8080/api/operator/tasks/<taskId>/attempts
+```
+
+- Только `OPERATOR`; причина обязательна (1..500 символов после обрезки, переводы строк допустимы).
+- `Idempotency-Key` — отдельная от создания заданий область `(оператор, ключ)`. Повтор того же ключа и той же
+  причины — `200` с `Idempotent-Replayed: true`, без второго аудита и второй смены состояния; тот же ключ с
+  другой причиной или для другого задания — `409 OPERATOR_ACTION_KEY_REUSED`.
+- `PARKED` или `PENDING` → запись доступна немедленно, следующая попытка помечается `MANUAL`, в аудите
+  `MANUAL_RETRY_REQUESTED` с оператором и причиной. Сам запрос оператора HTTP не выполняет — это делает worker.
+- `IN_PROGRESS` → `409 DELIVERY_IN_PROGRESS`; `ACKNOWLEDGED` → `409 DELIVERY_ALREADY_ACCEPTED`; ничего не меняется
+  и не сохраняется.
+- Ответ: `{"replayed": false, "taskId": …, "previousStatus": "PARKED", "scheduledStatus": "PENDING", "scheduledAt": …}`.
+
+История попыток содержит номер, `attemptId`, `trigger` (`AUTOMATIC`/`MANUAL`), исход, worker, время,
+HTTP-статус и машинный код ошибки — без lease token, payload, заголовков и тела ответа.
+
+### Конфигурация worker
+
+Все настройки — переменные `RTE_*`, секретов нет. Длительности — `500ms`, `5s`, `1m` или ISO-8601.
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `RTE_DELIVERY_ENABLED` | `false` | запуск фонового worker (в Compose — `false` до C04) |
+| `RTE_DELIVERY_EXTERNAL_BASE_URL` | `http://localhost:8081` (Compose: `http://emulator:8081`) | базовый URL внешнего сервиса, без учётных данных |
+| `RTE_DELIVERY_WORKER_ID` | имя хоста + суффикс | владелец lease в БД и попытках |
+| `RTE_DELIVERY_POLL_INTERVAL` | `1s` | пауза между тиками |
+| `RTE_DELIVERY_BATCH_SIZE` | `10` | максимум записей за тик (1..1000) |
+| `RTE_DELIVERY_LEASE_DURATION` | `30s` | срок lease; должен превышать connect + request timeout |
+| `RTE_DELIVERY_CONNECT_TIMEOUT` | `2s` | таймаут соединения |
+| `RTE_DELIVERY_REQUEST_TIMEOUT` | `10s` | таймаут ответа |
+| `RTE_DELIVERY_BACKOFF_BASE` | `1s` | первая задержка повтора |
+| `RTE_DELIVERY_BACKOFF_CAP` | `5m` | максимальная задержка |
+| `RTE_DELIVERY_BACKOFF_JITTER_RATIO` | `0.5` | доля случайного уменьшения задержки (0..1) |
+| `RTE_LOG_FORMAT` | `ecs` | формат структурированных логов (`ecs`, `logstash`, `gelf`); общая `LOG_FORMAT` не читается |
 
 ## Тесты и проверки
 
@@ -201,11 +271,12 @@ scripts/verify.sh
 4. `stack` — чистый `build`/`up` в **отдельном** Compose-проекте `rte-verify` (порты 13000/18080/18081,
    собственные volume), health всех сервисов и прокси frontend, серверная проверка ролей, изоляция БД
    (сеть, роли, таблицы), HTTP-smoke создания задания (`201` → повтор `200` → другой payload `409`,
-   по одной строке task/idempotency/audit/outbox), `restart` и `down`/`up` без `-v` с проверкой маркерных
+   по одной строке task/idempotency/audit/outbox; worker выключен — попыток доставки нет, история попыток
+   доступна оператору), `restart` и `down`/`up` без `-v` с проверкой маркерных
    записей, неизменной истории Flyway и повтора submit после перезапуска. В конце проверочный стек удаляется
    вместе со своими volume; рабочий стек не затрагивается.
 
-Тесты backend для C02 (`backend/src/test/java/.../task`):
+Тесты заданий C02 (`backend/src/test/java/.../task`):
 
 | Тест | Что доказывает (на реальном PostgreSQL) |
 |---|---|
@@ -214,6 +285,21 @@ scripts/verify.sh
 | `TaskRestartIT` | два независимых запуска приложения над одной БД: replay и конфликт после перезапуска |
 | `TaskSchemaUpgradeIT` | `V2` применяется поверх схемы C01 (только `V1`) без изменения её данных и истории |
 | `TaskInputValidatorTest`, `RequestFingerprintTest` | нормализация, границы, однозначность канонизации |
+
+Тесты доставки C03 (`backend/src/test/java/.../delivery`) — реальный PostgreSQL, настоящий локальный HTTP-сервер
+(`ExternalServiceStub` на JDK `HttpServer`), управляемые часы и детерминированный jitter, без реальных ожиданий
+retry:
+
+| Тест | Что доказывает |
+|---|---|
+| `DeliveryWorkerIT` | `202` → одна попытка, `ACKNOWLEDGED`/`DELIVERY_ACCEPTED`, payload с новым `attemptId` и стабильными ключами; 15 временных ошибок (`500/429/503/408/425`) без parking с backoff 1, 2, 4 … 60 с (cap); connect failure; потерянный ответ и таймаут → `UNKNOWN` и новая попытка; `400/409/422` паркуются навсегда; пустой/битый/чужой `202` и `200`/`404` не становятся успехом; два worker отправляют 12 записей ровно по одному разу; истёкшая lease → `ABANDONED_UNKNOWN` и новый `attemptId`; устаревшее завершение не трогает новую lease и итог; сбой транзакции завершения не даёт ложного подтверждения; неизменность попыток в БД |
+| `ManualRetryIT` | ручной повтор из `PARKED` и `PENDING`, actor/причина в аудите, попытка `MANUAL` с новым ID; идемпотентность ключа, `OPERATOR_ACTION_KEY_REUSED`, 10 одновременных кликов → одно изменение; `409` для `IN_PROGRESS`/`ACKNOWLEDGED`; `401`/`403` и валидация; история попыток упорядочена и без чувствительных полей |
+| `DeliveryRestartIT` | расписание повтора и история попыток переживают полный перезапуск приложения (запуск с `LOG_FORMAT=json`) |
+| `DeliverySchemaUpgradeIT` | `V3` поверх реальной `V1+V2` с существующими task/outbox/audit строками и новые ограничения |
+| `RetryBackoffTest`, `NamespacedConfigurationTest` | backoff на ранних и огромных номерах, cap и jitter; только `RTE_LOG_FORMAT`/`RTE_DELIVERY_*`, worker выключен по умолчанию, небезопасные настройки отвергаются |
+
+Внешняя переменная `LOG_FORMAT` проекту безразлична: `scripts/verify.*` специально выставляют `LOG_FORMAT=json`
+на весь прогон Maven и Compose.
 
 Только backend: `mvnw.cmd -pl backend -am verify` (Windows) / `./mvnw -pl backend -am verify`.
 
@@ -233,7 +319,7 @@ npm run dev                  # Vite dev server :5173, проксирует /back
 - Flyway применяется автоматически при старте каждого сервиса, каждый — к своей БД и со своей
   `flyway_schema_history`.
 - backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`,
-  `V2__tasks_idempotency_audit_outbox.sql`).
+  `V2__tasks_idempotency_audit_outbox.sql`, `V3__delivery_worker_attempts.sql`).
 - emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`).
 - Новые изменения — только новыми файлами `V<N>__<описание>.sql`; применённые миграции не редактируются.
 - Hibernate работает в режиме `ddl-auto=validate`: схема меняется только миграциями.
@@ -250,11 +336,15 @@ docker compose up -d --wait   # повторный запуск с теми же
 `docker compose down -v` **удаляет** volume `backend-db-data` и `emulator-db-data` со всеми данными.
 Используйте только для намеренного сброса.
 
-## Ограничения этапа C02
+## Ограничения этапа C03
 
-- Задания создаются и ставятся в outbox (`PENDING`), но **не доставляются**: worker доставки, попытки
-  (`attempt_id`), повторы с backoff, входящие результаты (inbox), reconciliation и операторские действия
-  («Считать выполненным», ручной повтор) — следующие этапы. Состояние нового задания всегда `PENDING_DELIVERY`.
+- Эмулятор ещё не реализует `POST /api/external/tasks` (этап C04), поэтому в обычном Compose
+  `RTE_DELIVERY_ENABLED=false`: задания остаются `PENDING_DELIVERY`, попыток нет. Worker проверен
+  интеграционными тестами против настоящего локального HTTP-сервера; включать его в Compose до C04 не нужно —
+  запросы получат `404` и запись будет запаркована как протокольная ошибка.
+- Входящие результаты исполнения (inbox), reconciliation и «Считать выполненным» — следующие этапы;
+  `DELIVERY_ACCEPTED` — только подтверждение приёма.
+- `Retry-After` внешнего сервиса не учитывается: задержку определяет собственный backoff.
 - Владелец задания привязан к `demo_user`; реальная схема пользователей появится вместе со способом входа.
 - Записи идемпотентности хранятся бессрочно (политика срока хранения ключей не определена).
 - Списки используют offset-пагинацию: детерминирована при неизменных данных; при одновременных вставках
