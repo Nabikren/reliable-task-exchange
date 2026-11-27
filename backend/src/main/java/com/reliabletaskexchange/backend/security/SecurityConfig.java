@@ -29,6 +29,9 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET, "/api/health", "/actuator/health", "/actuator/health/**")
                         .permitAll()
+                        // C05: service-to-service callback результатов внешней системы (внутренняя сеть
+                        // Compose); пользовательская аутентификация к нему не применяется.
+                        .requestMatchers(HttpMethod.POST, "/api/external/results").permitAll()
                         .requestMatchers("/api/initiator/**").hasRole(Role.INITIATOR.name())
                         .requestMatchers("/api/operator/**").hasRole(Role.OPERATOR.name())
                         .anyRequest().authenticated())

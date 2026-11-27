@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Полная воспроизводимая проверка этапов C01–C04R1 (Linux/macOS/WSL/Git Bash).
+# Полная воспроизводимая проверка этапов C01–C05 (Linux/macOS/WSL/Git Bash).
 # Требуется только Docker (+ Compose v2). Java не нужна: Maven выполняется в контейнере JDK 21.
 # Node используется локально, если он есть, иначе — в контейнере node:22.
 #
@@ -90,6 +90,33 @@ post_task() { # post_task <base-url> <idempotency-key> <title> -> "<http-code> <
   echo "$code ${id:--} ${replayed:--}"
 }
 
+bsql() { sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" "$1"; }
+esql() { sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" "$1"; }
+bsql_is() { [ "$(bsql "$1")" = "$2" ]; }
+esql_is() { [ "$(esql "$1")" = "$2" ]; }
+biz_status() { # biz_status <base-url> <taskId> — бизнес-исход C05
+  curl -s -u initiator:initiator-demo "$1/api/initiator/tasks/$2" | json_field businessStatus # демо-учётка, gitleaks:allow
+}
+biz_is() { [ "$(biz_status "$1" "$2")" = "$3" ]; }
+report_has() { # отчёт выполненных инициатора содержит задание
+  curl -s -u initiator:initiator-demo "$1/api/initiator/reports/completed?size=100" | grep -q "\"taskId\":\"$2\"" # gitleaks:allow
+}
+queue_has() { # очередь инцидентов оператора содержит задание
+  curl -s -u operator:operator-demo "$1/api/operator/incidents?size=100" | grep -q "\"taskId\":\"$2\"" # gitleaks:allow
+}
+set_plan() { curl -s -X PUT -H 'Content-Type: application/json' -d "$2" "$1/api/control/fault-plan" >/dev/null; }
+new_task() { post_task "$1" "$2" "$3" | cut -d' ' -f2; }
+operator_post() { # operator_post <url> <idempotency-key|-> <json|-> -> "<http-code>" и тело в $OP_BODY
+  local out; out="$(mktemp)"
+  local args=(-s -o "$out" -w '%{http_code}' -u operator:operator-demo -X POST) # демо-учётка, gitleaks:allow
+  [ "$2" != "-" ] && args+=(-H "Idempotency-Key: $2")
+  [ "$3" != "-" ] && args+=(-H 'Content-Type: application/json' -d "$3")
+  OP_CODE="$(curl "${args[@]}" "$1")"
+  OP_BODY="$(tr -d '\r\n' < "$out")"
+  rm -f "$out"
+}
+codes_of() { grep -o '"code": *"[^"]*"' | sed -E 's/.*"([^"]*)"$/\1/' | sort | paste -sd, -; }
+
 # unzip нужен Maven Wrapper (SHA-256 зафиксирован для .zip-дистрибутива Maven).
 MAVEN_IN_CONTAINER="apt-get update -qq && apt-get install -y -qq --no-install-recommends unzip >/dev/null \
   && sed -i 's/\r\$//' mvnw && chmod +x mvnw && ./mvnw -B -ntp verify"
@@ -157,8 +184,8 @@ check_health_all() {
 }
 
 check_data() { # check_data <phase>
-  expect_eq "[$1] backend flyway V1..V3" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
-    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
+  expect_eq "[$1] backend flyway V1..V4" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true,4:true"
   expect_eq "[$1] emulator flyway V1..V3" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
     "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
   expect_eq "[$1] backend seed" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
@@ -214,8 +241,8 @@ run_stack() {
     "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" "select attempt_id from task_delivery_attempt where task_id = '$task_id' and outcome = 'ACKNOWLEDGED'")"
   expect_eq "businessKey backend = businessKey эмулятора" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
     "select business_key from task where task_id = '$task_id'")" "$business_key"
-  expect_eq "result outbox эмулятора сохранён (sender выключен)" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
-    "select count(*) from ext_result_dispatch where business_key = '$business_key' and state = 'PENDING'")" "1"
+  expect_eq "result outbox эмулятора: одна отправка результата" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select count(*) from ext_result_dispatch where business_key = '$business_key'")" "1"
 
   step "5c. Потеря ответа после исполнения: новый attemptId, тот же businessKey, одно исполнение"
   expect_eq "fault plan установлен" "$(curl -s -X PUT -H 'Content-Type: application/json' \
@@ -238,6 +265,80 @@ run_stack() {
   expect_eq "эмулятор API: executionCount после повтора" "$(emu_count "$lost_id" | json_field executionCount)" "1"
   expect_eq "emulator-db: максимум исполнений на businessKey" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
     "select coalesce(max(c), 0) from (select count(*) c from ext_execution group by business_key) x")" "1"
+
+  step "5d. NORMAL: callback результата -> подтверждённое исполнение и отчёт (C05)"
+  wait_for "backend: задание COMPLETED (подтверждённый результат)" 60 biz_is "$b" "$task_id" COMPLETED
+  wait_for "отчёт выполненных содержит задание" 10 report_has "$b" "$task_id"
+  expect_eq "эмулятор: отправка результата DELIVERED" "$(esql "select string_agg(state, ',') from ext_result_dispatch where business_key = '$business_key'")" "DELIVERED"
+  expect_eq "backend: receipt/сообщение/подтверждение" "$(bsql "select (select count(*) from task_result_receipt where task_id = '$task_id' and outcome = 'ACCEPTED')||'/'||(select count(*) from task_result_message where task_id = '$task_id')||'/'||(select count(*) from task_audit_event where task_id = '$task_id' and event_type = 'EXECUTION_CONFIRMED')")" "1/1/1"
+  expect_eq "статус доставки остаётся отдельным (DELIVERY_ACCEPTED)" "$(task_status "$b" "$task_id")" "DELIVERY_ACCEPTED"
+  expect_eq "эмулятор API: executionCount" "$(emu_count "$task_id" | json_field executionCount)" "1"
+  wait_for "потерянный ответ: одно подтверждение исполнения" 60 biz_is "$b" "$lost_id" COMPLETED
+  expect_eq "потерянный ответ: EXECUTION_CONFIRMED и executionCount" "$(bsql "select count(*) from task_audit_event where task_id = '$lost_id' and event_type = 'EXECUTION_CONFIRMED'")/$(emu_count "$lost_id" | json_field executionCount)" "1/1"
+
+  step "5e. DUPLICATE: два receipt, одно логическое сообщение, одно подтверждение"
+  set_plan "$e" '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"DUPLICATE","resultRemaining":1,"resultDelayMs":0}'
+  local dup_id; dup_id="$(new_task "$b" "$task_key-dup" "verify duplicate")"
+  wait_for "DUPLICATE: два receipt (ACCEPTED, DUPLICATE)" 60 bsql_is "select string_agg(outcome, ',' order by arrival_seq) from task_result_receipt where task_id = '$dup_id'" "ACCEPTED,DUPLICATE"
+  expect_eq "DUPLICATE: сообщений/подтверждений/исполнений" "$(bsql "select (select count(*) from task_result_message where task_id = '$dup_id')||'/'||(select count(*) from task_audit_event where task_id = '$dup_id' and event_type = 'EXECUTION_CONFIRMED')")/$(emu_count "$dup_id" | json_field executionCount)" "1/1/1"
+  expect_eq "DUPLICATE: бизнес-исход" "$(biz_status "$b" "$dup_id")" "COMPLETED"
+
+  step "5f. OLD_AFTER_NEW: позднее STARTED — текущее по arrival order, подтверждение не откатилось"
+  set_plan "$e" '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"OLD_AFTER_NEW","resultRemaining":1,"resultDelayMs":0}'
+  local old_id; old_id="$(new_task "$b" "$task_key-old" "verify old after new")"
+  wait_for "OLD_AFTER_NEW: два принятых сообщения" 60 bsql_is "select count(*) from task_result_message where task_id = '$old_id'" "2"
+  expect_eq "OLD_AFTER_NEW: текущее/подтверждённое" "$(bsql "select r.current_result_status||'/'||m.result_status from task_result_state r join task_result_message m on m.message_id = r.confirmed_message_id where r.task_id = '$old_id'")" "STARTED/COMPLETED"
+  expect_eq "OLD_AFTER_NEW: внешнее время позднего сообщения раньше" "$(bsql "select (select external_created_at from task_result_message where task_id = '$old_id' and result_status = 'STARTED') < (select external_created_at from task_result_message where task_id = '$old_id' and result_status = 'COMPLETED')")" "t"
+  expect_eq "OLD_AFTER_NEW: бизнес-исход остаётся COMPLETED" "$(biz_status "$b" "$old_id")" "COMPLETED"
+
+  step "5g. MALFORMED: backend сохраняет отклонённый receipt (4xx), эмулятор паркует отправку без цикла"
+  local malformed_before; malformed_before="$(bsql "select count(*) from task_result_receipt where outcome = 'MALFORMED_JSON'")"
+  set_plan "$e" '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"MALFORMED","resultRemaining":1,"resultDelayMs":0}'
+  local bad_id bad_bk; bad_id="$(new_task "$b" "$task_key-malformed" "verify malformed")"
+  wait_for "MALFORMED: эмулятор исполнил операцию" 60 emu_executions_are "$bad_id" 1
+  bad_bk="$(emu_count "$bad_id" | json_field businessKey)"
+  wait_for "MALFORMED: отправка эмулятора PARKED (HTTP_400)" 60 esql_is "select state||':'||last_error_code from ext_result_dispatch where business_key = '$bad_bk'" "PARKED:HTTP_400"
+  expect_eq "MALFORMED: backend сохранил receipt MALFORMED_JSON" "$(bsql "select count(*) from task_result_receipt where outcome = 'MALFORMED_JSON'")" "$((malformed_before + 1))"
+  sleep 3
+  expect_eq "MALFORMED: автоматического цикла нет (одна отправка)" "$(esql "select count(*) from ext_result_send_attempt a join ext_result_dispatch d on d.dispatch_id = a.dispatch_id where d.business_key = '$bad_bk'")" "1"
+  expect_eq "MALFORMED: задание не стало COMPLETED" "$(biz_status "$b" "$bad_id")" "IN_PROGRESS"
+  if report_has "$b" "$bad_id"; then fail "MALFORMED-задание попало в отчёт"; else pass "MALFORMED-задание не в отчёте"; fi
+
+  step "5h. Resolve-without-result: инцидент закрыт, отчёт пуст; поздний COMPLETED включает задание"
+  set_plan "$e" '{"deliveryMode":"CONTENT_REJECTED","deliveryRemaining":2,"resultMode":"NORMAL","resultRemaining":0,"resultDelayMs":0}'
+  local res_id miss_id
+  res_id="$(new_task "$b" "$task_key-resolve" "verify resolve")"
+  wait_for "задание DELIVERY_PROBLEM (422 эмулятора)" 60 status_is "$b" "$res_id" DELIVERY_PROBLEM
+  miss_id="$(new_task "$b" "$task_key-missing" "verify missing operation")"
+  wait_for "второе задание DELIVERY_PROBLEM" 60 status_is "$b" "$miss_id" DELIVERY_PROBLEM
+  wait_for "инцидент в очереди оператора" 10 queue_has "$b" "$res_id"
+  expect_eq "бизнес-исход до закрытия" "$(biz_status "$b" "$res_id")" "ACTION_REQUIRED"
+  operator_post "$b/api/operator/tasks/$res_id/resolve-without-result" "$task_key-resolve-op" '{"reason":"verify: closed without result"}'
+  expect_eq "resolve-without-result" "$OP_CODE/$(echo "$OP_BODY" | json_field newState)/$(echo "$OP_BODY" | json_field executionConfirmed)" "200/RESOLVED_WITHOUT_RESULT/false"
+  operator_post "$b/api/operator/tasks/$res_id/resolve-without-result" "$task_key-resolve-op" '{"reason":"verify: closed without result"}'
+  expect_eq "повтор resolve (идемпотентно)" "$OP_CODE/$(echo "$OP_BODY" | json_field replayed)" "200/true"
+  if queue_has "$b" "$res_id"; then fail "инцидент остался в очереди"; else pass "инцидент исчез из очереди"; fi
+  if report_has "$b" "$res_id"; then fail "закрытое без результата задание в отчёте"; else pass "отчёт не содержит закрытое без результата задание"; fi
+  expect_eq "бизнес-исход после закрытия" "$(biz_status "$b" "$res_id")" "CLOSED_WITHOUT_RESULT"
+  operator_post "$b/api/operator/tasks/$res_id/retry" "$task_key-retry-op" '{"reason":"verify: partner fixed the data"}'
+  expect_eq "ручной повтор после закрытия" "$OP_CODE" "202"
+  wait_for "поздний результат: задание COMPLETED" 90 biz_is "$b" "$res_id" COMPLETED
+  wait_for "поздний результат: задание в отчёте" 10 report_has "$b" "$res_id"
+  expect_eq "аудит: закрытие и подтверждение" "$(bsql "select string_agg(event_type, ',' order by event_id) from task_audit_event where task_id = '$res_id' and event_type in ('INCIDENT_OPENED','INCIDENT_RESOLVED_WITHOUT_RESULT','EXECUTION_CONFIRMED')")" "INCIDENT_OPENED,INCIDENT_RESOLVED_WITHOUT_RESULT,EXECUTION_CONFIRMED"
+
+  step "5i. Reconciliation через HTTP diagnostics API эмулятора (ничего не исправляет)"
+  operator_post "$b/api/operator/tasks/$task_id/reconciliations" - -
+  expect_eq "сверка NORMAL" "$OP_CODE/$(echo "$OP_BODY" | json_field status)" "201/MATCHED"
+  local before_bad; before_bad="$(bsql "select t.status||'/'||o.status||'/'||(select count(*) from task_result_state r where r.task_id = t.task_id) from task t join task_outbox o on o.task_id = t.task_id where t.task_id = '$bad_id'")"
+  operator_post "$b/api/operator/tasks/$bad_id/reconciliations" - -
+  expect_eq "сверка MALFORMED: расхождения" "$OP_CODE/$(echo "$OP_BODY" | json_field status)/$(echo "$OP_BODY" | codes_of)" "201/DISCREPANCIES_FOUND/EXECUTED_BUT_NOT_CONFIRMED,RESULT_DISPATCH_PARKED"
+  expect_eq "сверка ничего не изменила" "$(bsql "select t.status||'/'||o.status||'/'||(select count(*) from task_result_state r where r.task_id = t.task_id) from task t join task_outbox o on o.task_id = t.task_id where t.task_id = '$bad_id'")" "$before_bad"
+  operator_post "$b/api/operator/tasks/$miss_id/reconciliations" - -
+  expect_eq "сверка: операции нет у эмулятора" "$OP_CODE/$(echo "$OP_BODY" | json_field status)/$(echo "$OP_BODY" | codes_of)" "201/DISCREPANCIES_FOUND/EXTERNAL_OPERATION_MISSING"
+  expect_eq "снимки сверки сохранены" "$(bsql "select count(*) from task_reconciliation_run where task_id in ('$task_id','$bad_id','$miss_id')")" "3"
+  expect_code 403 "initiator POST /api/operator/.../reconciliations" -u initiator:initiator-demo -X POST "$b/api/operator/tasks/$task_id/reconciliations"
+  expect_code 401 "anonymous GET /api/operator/incidents" "$b/api/operator/incidents"
+  set_plan "$e" '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"NORMAL","resultRemaining":0,"resultDelayMs":0}'
 
   step "6. Изоляция БД: backend <-/-> emulator"
   if dc exec -T backend getent hosts emulator-db >/dev/null 2>&1; then fail "backend разрешает имя emulator-db"; else pass "backend не видит emulator-db в сети"; fi

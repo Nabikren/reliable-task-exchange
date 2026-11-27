@@ -98,3 +98,20 @@ Content-Type: application/json
 
 Тела ошибок — `application/problem+json` с полем `code`; backend их не читает. Число HTTP-запросов не равно
 числу исполнений: независимый счётчик — `GET /api/diagnostics/operations/{businessKey}/execution-count`.
+
+## API инициатора и оператора backend (C05)
+
+Подтверждение доставки ≠ исполнение; операторское закрытие ≠ исполнение. Технические детали lease и ошибок
+доставки инициатору не показываются; сырое тело callback не показывается никому.
+
+| Метод и путь | Роль | Назначение |
+|---|---|---|
+| `GET /api/initiator/tasks`, `GET /api/initiator/tasks/{taskId}` | INITIATOR | свои задания: `status` (доставка), `businessStatus` (`IN_PROGRESS`/`ACTION_REQUIRED`/`COMPLETED`/`CLOSED_WITHOUT_RESULT`), `executionConfirmed`, `confirmedAt`, `resultSummary`; чужое → `404` |
+| `GET /api/initiator/reports/completed?page=&size=` | INITIATOR | отчёт выполненных: только свои задания с подтверждённым внешним `COMPLETED`, `confirmedAt desc, taskId desc` |
+| `POST /api/external/results` | — (service-to-service) | callback результатов, см. [result-api.md](result-api.md) |
+| `GET /api/operator/tasks/{taskId}/result` | OPERATOR | доставка, текущее принятое сообщение, подтверждённое исполнение, последний receipt, история receipt (без тела), логические сообщения, инциденты |
+| `GET /api/operator/result-receipts?page=&size=` | OPERATOR | все вызовы callback, в том числе неразбираемые и с неизвестным `businessKey` |
+| `GET /api/operator/incidents?page=&size=` | OPERATOR | очередь внимания: открытые инциденты |
+| `POST /api/operator/tasks/{taskId}/resolve-without-result` + `Idempotency-Key`, `{"reason": "..."}` | OPERATOR | закрыть инцидент без внешнего результата; `200`, повтор — `200` + `Idempotent-Replayed: true`; другой запрос с тем же ключом — `409 OPERATOR_ACTION_KEY_REUSED`; нет открытого инцидента — `409 NO_OPEN_INCIDENT`; исполнение уже подтверждено — `409 EXECUTION_ALREADY_CONFIRMED` |
+| `POST /api/operator/tasks/{taskId}/reconciliations` | OPERATOR | сверка одного задания с внешним сервисом через его diagnostics API; `201` + неизменяемый снимок |
+| `GET /api/operator/reconciliations/{runId}`, `GET /api/operator/tasks/{taskId}/reconciliations` | OPERATOR | чтение снимков сверки |

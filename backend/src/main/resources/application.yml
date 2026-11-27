@@ -58,3 +58,13 @@ rte:
       base: ${RTE_DELIVERY_BACKOFF_BASE:1s}
       cap: ${RTE_DELIVERY_BACKOFF_CAP:5m}
       jitter-ratio: ${RTE_DELIVERY_BACKOFF_JITTER_RATIO:0.5}
+  # Inbox результатов (C05): POST /api/external/results. Предел тела и сохраняемый префикс oversized-тела.
+  results:
+    max-body-bytes: ${RTE_RESULTS_MAX_BODY_BYTES:16384}
+    stored-prefix-bytes: ${RTE_RESULTS_STORED_PREFIX_BYTES:1024}
+  # Сверка с внешним сервисом (C05) — только через его HTTP diagnostics API, без доступа к чужой БД.
+  reconciliation:
+    emulator-base-url: ${RTE_RECONCILIATION_EMULATOR_BASE_URL:http://localhost:8081}
+    connect-timeout: ${RTE_RECONCILIATION_CONNECT_TIMEOUT:2s}
+    request-timeout: ${RTE_RECONCILIATION_REQUEST_TIMEOUT:5s}
+    max-response-bytes: ${RTE_RECONCILIATION_MAX_RESPONSE_BYTES:262144}

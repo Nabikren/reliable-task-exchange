@@ -6,6 +6,7 @@ import com.reliabletaskexchange.backend.delivery.DeliveryRepository.OpenAttempt;
 import com.reliabletaskexchange.backend.task.AuditEventType;
 import com.reliabletaskexchange.backend.task.OutboxStatus;
 import com.reliabletaskexchange.backend.task.TaskStatus;
+import com.reliabletaskexchange.backend.incident.IncidentLifecycle;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -47,10 +48,12 @@ public class DeliveryTransactions {
     private final RetryBackoff backoff;
     private final DeliveryRandom random;
     private final Clock clock;
+    private final IncidentLifecycle incidents;
 
     public DeliveryTransactions(DeliveryRepository repository, DeliveryProperties properties, DeliveryRandom random,
-            Clock clock) {
+            Clock clock, IncidentLifecycle incidents) {
         this.repository = repository;
+        this.incidents = incidents;
         this.properties = properties;
         this.backoff = new RetryBackoff(properties.backoff());
         this.random = random;
@@ -165,6 +168,7 @@ public class DeliveryTransactions {
                 repository.updateTaskStatus(claim.taskId(), TaskStatus.DELIVERY_ACCEPTED, now);
                 repository.insertAudit(claim.taskId(), AuditEventType.DELIVERY_ACKNOWLEDGED, null, SYSTEM_ROLE,
                         details, now);
+                incidents.onDeliveryAcknowledged(claim.taskId(), now);
             }
             case PENDING -> repository.insertAudit(claim.taskId(), AuditEventType.DELIVERY_RETRY_SCHEDULED, null,
                     SYSTEM_ROLE, details, now);
@@ -172,6 +176,7 @@ public class DeliveryTransactions {
                 repository.updateTaskStatus(claim.taskId(), TaskStatus.DELIVERY_PROBLEM, now);
                 repository.insertAudit(claim.taskId(), AuditEventType.DELIVERY_PARKED, null, SYSTEM_ROLE, details,
                         now);
+                incidents.onDeliveryParked(claim.taskId(), now);
             }
             default -> throw new IllegalStateException("Unexpected target " + target);
         }

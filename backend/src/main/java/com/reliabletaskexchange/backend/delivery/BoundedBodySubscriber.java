@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * <p>Сам подписчик не ограничивает время: общий deadline обеспечивает {@link ExternalTaskClient}, который при
  * его истечении вызывает {@link #cancel()} и отменяет future обмена.
  */
-final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+public final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
 
     private final int limit;
     private final byte[] buffer;
@@ -25,7 +25,7 @@ final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]>
     private final CompletableFuture<byte[]> result = new CompletableFuture<>();
     private final AtomicReference<Flow.Subscription> subscription = new AtomicReference<>();
 
-    BoundedBodySubscriber(int limit) {
+    public BoundedBodySubscriber(int limit) {
         this.limit = limit;
         this.buffer = new byte[limit + 1];
     }
@@ -77,7 +77,7 @@ final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]>
     }
 
     /** Прекращает чтение и освобождает соединение. Идемпотентно. */
-    void cancel() {
+    public void cancel() {
         Flow.Subscription s = subscription.getAndSet(CANCELLED);
         if (s != null && s != CANCELLED) {
             s.cancel();

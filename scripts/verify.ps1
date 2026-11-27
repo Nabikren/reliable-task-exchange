@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Полная воспроизводимая проверка этапов C01–C04 на Windows (PowerShell 5.1+ или 7+).
+  Полная воспроизводимая проверка этапов C01–C05 на Windows (PowerShell 5.1+ или 7+).
 
 .DESCRIPTION
   Требуется только Docker Desktop (Compose v2). Java не нужна: Maven выполняется в контейнере JDK 21.
@@ -152,6 +152,39 @@ function Post-Task([string] $BaseUrl, [string] $Key, [string] $Title, [string] $
     }
 }
 
+function BSql([string] $Query) { return Sql 'backend-db' $BackendDbUser $BackendDbName $Query }
+function ESql([string] $Query) { return Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName $Query }
+function Business-Status([string] $BaseUrl, [string] $TaskId) {
+    $t = Get-Json "$BaseUrl/api/initiator/tasks/$TaskId" 'initiator' 'initiator-demo'
+    if ($t) { return [string] $t.businessStatus } else { return '' }
+}
+function Report-Has([string] $BaseUrl, [string] $TaskId) {
+    $r = Get-Json "$BaseUrl/api/initiator/reports/completed?size=100" 'initiator' 'initiator-demo'
+    return [bool] ($r -and @($r.items | Where-Object { $_.taskId -eq $TaskId }).Count -gt 0)
+}
+function Queue-Has([string] $BaseUrl, [string] $TaskId) {
+    $r = Get-Json "$BaseUrl/api/operator/incidents?size=100" 'operator' 'operator-demo'
+    return [bool] ($r -and @($r.items | Where-Object { $_.taskId -eq $TaskId }).Count -gt 0)
+}
+function Set-Plan([string] $EmulatorUrl, [string] $Json) { $null = Put-Json "$EmulatorUrl/api/control/fault-plan" $Json }
+function New-Task([string] $BaseUrl, [string] $Key, [string] $Title) { return ((Post-Task $BaseUrl $Key $Title) -split ' ')[1] }
+function Operator-Post([string] $Url, [string] $Key = '', [string] $Body = $null) {
+    # Возвращает объект { Code; Json } (только ASCII в теле запроса).
+    $token = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('operator:operator-demo'))
+    $headers = @{ 'Authorization' = "Basic $token" }
+    if ($Key) { $headers['Idempotency-Key'] = $Key }
+    $params = @{ Uri = $Url; Method = 'Post'; Headers = $headers; UseBasicParsing = $true; TimeoutSec = 30 }
+    if ($Body) { $params['Body'] = [Text.Encoding]::UTF8.GetBytes($Body); $params['ContentType'] = 'application/json' }
+    try {
+        $r = Invoke-WebRequest @params
+        return [pscustomobject] @{ Code = [int] $r.StatusCode; Json = ($r.Content | ConvertFrom-Json) }
+    } catch {
+        if ($_.Exception.Response) { return [pscustomobject] @{ Code = [int] $_.Exception.Response.StatusCode; Json = $null } }
+        return [pscustomobject] @{ Code = 0; Json = $null }
+    }
+}
+function Codes-Of($Run) { return ((@($Run.discrepancies | ForEach-Object { [string] $_.code }) | Sort-Object) -join ',') }
+
 # unzip нужен Maven Wrapper (SHA-256 зафиксирован для .zip-дистрибутива Maven).
 $MavenInContainer = "apt-get update -qq && apt-get install -y -qq --no-install-recommends unzip >/dev/null && sed -i 's/\r`$//' mvnw && chmod +x mvnw && ./mvnw -B -ntp verify"
 
@@ -239,7 +272,7 @@ function Check-HealthAll {
 }
 
 function Check-Data([string] $Phase) {
-    Expect-Eq "[$Phase] backend flyway V1..V3" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true'
+    Expect-Eq "[$Phase] backend flyway V1..V4" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true,4:true'
     Expect-Eq "[$Phase] emulator flyway V1..V3" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true'
     Expect-Eq "[$Phase] backend seed" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(username||'/'||role, ',' order by id) from demo_user") 'initiator/INITIATOR,operator/OPERATOR'
     Expect-Eq "[$Phase] emulator seed" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from emulator_setting where setting_key = 'instance.label'") '1'
@@ -283,7 +316,7 @@ function Run-Stack {
     Expect-Eq 'emulator-db SQL: исполнений businessKey' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from ext_execution where business_key = '$businessKey'") '1'
     Expect-Eq 'attemptId backend = attemptId эмулятора' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select attempt_id from ext_delivery_attempt where business_key = '$businessKey'") (Sql 'backend-db' $BackendDbUser $BackendDbName "select attempt_id from task_delivery_attempt where task_id = '$taskId' and outcome = 'ACKNOWLEDGED'")
     Expect-Eq 'businessKey backend = businessKey эмулятора' (Sql 'backend-db' $BackendDbUser $BackendDbName "select business_key from task where task_id = '$taskId'") $businessKey
-    Expect-Eq 'result outbox эмулятора сохранён (sender выключен)' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from ext_result_dispatch where business_key = '$businessKey' and state = 'PENDING'") '1'
+    Expect-Eq 'result outbox эмулятора: одна отправка результата' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from ext_result_dispatch where business_key = '$businessKey'") '1'
 
     Step '5c. Потеря ответа после исполнения: новый attemptId, тот же businessKey, одно исполнение'
     $e = "http://localhost:$($env:EMULATOR_PORT)"
@@ -302,6 +335,80 @@ function Run-Stack {
     Expect-Eq 'emulator-db: максимум исполнений на businessKey' (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select coalesce(max(c), 0) from (select count(*) c from ext_execution group by business_key) x") '1'
     Expect-Eq 'operator POST /api/initiator/tasks' ((Post-Task $b "$taskKey-op" 'operator' 'operator' 'operator-demo') -split ' ')[0] '403'
     Expect-Code 200 'operator GET /api/operator/tasks/{id}/audit' "$b/api/operator/tasks/$taskId/audit" 'operator' 'operator-demo'
+
+    Step '5d. NORMAL: callback результата -> подтверждённое исполнение и отчёт (C05)'
+    $null = Wait-For 'backend: задание COMPLETED (подтверждённый результат)' { (Business-Status $b $taskId) -eq 'COMPLETED' } 60
+    $null = Wait-For 'отчёт выполненных содержит задание' { Report-Has $b $taskId } 10
+    Expect-Eq 'эмулятор: отправка результата DELIVERED' (ESql "select string_agg(state, ',') from ext_result_dispatch where business_key = '$businessKey'") 'DELIVERED'
+    Expect-Eq 'backend: receipt/сообщение/подтверждение' (BSql "select (select count(*) from task_result_receipt where task_id = '$taskId' and outcome = 'ACCEPTED')||'/'||(select count(*) from task_result_message where task_id = '$taskId')||'/'||(select count(*) from task_audit_event where task_id = '$taskId' and event_type = 'EXECUTION_CONFIRMED')") '1/1/1'
+    Expect-Eq 'статус доставки остаётся отдельным (DELIVERY_ACCEPTED)' (Task-Status $b $taskId) 'DELIVERY_ACCEPTED'
+    Expect-Eq 'эмулятор API: executionCount' ([string] (Emulator-Count $taskId).executionCount) '1'
+    $null = Wait-For 'потерянный ответ: одно подтверждение исполнения' { (Business-Status $b $lostId) -eq 'COMPLETED' } 60
+    Expect-Eq 'потерянный ответ: EXECUTION_CONFIRMED и executionCount' ("$(BSql "select count(*) from task_audit_event where task_id = '$lostId' and event_type = 'EXECUTION_CONFIRMED'")/$((Emulator-Count $lostId).executionCount)") '1/1'
+
+    Step '5e. DUPLICATE: два receipt, одно логическое сообщение, одно подтверждение'
+    Set-Plan $e '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"DUPLICATE","resultRemaining":1,"resultDelayMs":0}'
+    $dupId = New-Task $b "$taskKey-dup" 'verify duplicate'
+    $null = Wait-For 'DUPLICATE: два receipt (ACCEPTED, DUPLICATE)' { (BSql "select string_agg(outcome, ',' order by arrival_seq) from task_result_receipt where task_id = '$dupId'") -eq 'ACCEPTED,DUPLICATE' } 60
+    Expect-Eq 'DUPLICATE: сообщений/подтверждений/исполнений' ("$(BSql "select (select count(*) from task_result_message where task_id = '$dupId')||'/'||(select count(*) from task_audit_event where task_id = '$dupId' and event_type = 'EXECUTION_CONFIRMED')")/$((Emulator-Count $dupId).executionCount)") '1/1/1'
+    Expect-Eq 'DUPLICATE: бизнес-исход' (Business-Status $b $dupId) 'COMPLETED'
+
+    Step '5f. OLD_AFTER_NEW: позднее STARTED — текущее по arrival order, подтверждение не откатилось'
+    Set-Plan $e '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"OLD_AFTER_NEW","resultRemaining":1,"resultDelayMs":0}'
+    $oldId = New-Task $b "$taskKey-old" 'verify old after new'
+    $null = Wait-For 'OLD_AFTER_NEW: два принятых сообщения' { (BSql "select count(*) from task_result_message where task_id = '$oldId'") -eq '2' } 60
+    Expect-Eq 'OLD_AFTER_NEW: текущее/подтверждённое' (BSql "select r.current_result_status||'/'||m.result_status from task_result_state r join task_result_message m on m.message_id = r.confirmed_message_id where r.task_id = '$oldId'") 'STARTED/COMPLETED'
+    Expect-Eq 'OLD_AFTER_NEW: внешнее время позднего сообщения раньше' (BSql "select (select external_created_at from task_result_message where task_id = '$oldId' and result_status = 'STARTED') < (select external_created_at from task_result_message where task_id = '$oldId' and result_status = 'COMPLETED')") 't'
+    Expect-Eq 'OLD_AFTER_NEW: бизнес-исход остаётся COMPLETED' (Business-Status $b $oldId) 'COMPLETED'
+
+    Step '5g. MALFORMED: backend сохраняет отклонённый receipt (4xx), эмулятор паркует отправку без цикла'
+    $malformedBefore = [int] (BSql "select count(*) from task_result_receipt where outcome = 'MALFORMED_JSON'")
+    Set-Plan $e '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"MALFORMED","resultRemaining":1,"resultDelayMs":0}'
+    $badId = New-Task $b "$taskKey-malformed" 'verify malformed'
+    $badOp = Wait-For 'MALFORMED: эмулятор исполнил операцию' { $c = Emulator-Count $badId; if ($c -and $c.executionCount -eq 1) { $c } } 60
+    $badBk = [string] $badOp.businessKey
+    $null = Wait-For 'MALFORMED: отправка эмулятора PARKED (HTTP_400)' { (ESql "select state||':'||last_error_code from ext_result_dispatch where business_key = '$badBk'") -eq 'PARKED:HTTP_400' } 60
+    Expect-Eq 'MALFORMED: backend сохранил receipt MALFORMED_JSON' (BSql "select count(*) from task_result_receipt where outcome = 'MALFORMED_JSON'") ([string] ($malformedBefore + 1))
+    Start-Sleep -Seconds 3
+    Expect-Eq 'MALFORMED: автоматического цикла нет (одна отправка)' (ESql "select count(*) from ext_result_send_attempt a join ext_result_dispatch d on d.dispatch_id = a.dispatch_id where d.business_key = '$badBk'") '1'
+    Expect-Eq 'MALFORMED: задание не стало COMPLETED' (Business-Status $b $badId) 'IN_PROGRESS'
+    if (Report-Has $b $badId) { Fail 'MALFORMED-задание попало в отчёт' } else { Pass 'MALFORMED-задание не в отчёте' }
+
+    Step '5h. Resolve-without-result: инцидент закрыт, отчёт пуст; поздний COMPLETED включает задание'
+    Set-Plan $e '{"deliveryMode":"CONTENT_REJECTED","deliveryRemaining":2,"resultMode":"NORMAL","resultRemaining":0,"resultDelayMs":0}'
+    $resId = New-Task $b "$taskKey-resolve" 'verify resolve'
+    $null = Wait-For 'задание DELIVERY_PROBLEM (422 эмулятора)' { (Task-Status $b $resId) -eq 'DELIVERY_PROBLEM' } 60
+    $missId = New-Task $b "$taskKey-missing" 'verify missing operation'
+    $null = Wait-For 'второе задание DELIVERY_PROBLEM' { (Task-Status $b $missId) -eq 'DELIVERY_PROBLEM' } 60
+    $null = Wait-For 'инцидент в очереди оператора' { Queue-Has $b $resId } 10
+    Expect-Eq 'бизнес-исход до закрытия' (Business-Status $b $resId) 'ACTION_REQUIRED'
+    $r = Operator-Post "$b/api/operator/tasks/$resId/resolve-without-result" "$taskKey-resolve-op" '{"reason":"verify: closed without result"}'
+    Expect-Eq 'resolve-without-result' "$($r.Code)/$($r.Json.newState)/$($r.Json.executionConfirmed)" '200/RESOLVED_WITHOUT_RESULT/False'
+    $r = Operator-Post "$b/api/operator/tasks/$resId/resolve-without-result" "$taskKey-resolve-op" '{"reason":"verify: closed without result"}'
+    Expect-Eq 'повтор resolve (идемпотентно)' "$($r.Code)/$($r.Json.replayed)" '200/True'
+    if (Queue-Has $b $resId) { Fail 'инцидент остался в очереди' } else { Pass 'инцидент исчез из очереди' }
+    if (Report-Has $b $resId) { Fail 'закрытое без результата задание в отчёте' } else { Pass 'отчёт не содержит закрытое без результата задание' }
+    Expect-Eq 'бизнес-исход после закрытия' (Business-Status $b $resId) 'CLOSED_WITHOUT_RESULT'
+    $r = Operator-Post "$b/api/operator/tasks/$resId/retry" "$taskKey-retry-op" '{"reason":"verify: partner fixed the data"}'
+    Expect-Eq 'ручной повтор после закрытия' ([string] $r.Code) '202'
+    $null = Wait-For 'поздний результат: задание COMPLETED' { (Business-Status $b $resId) -eq 'COMPLETED' } 90
+    $null = Wait-For 'поздний результат: задание в отчёте' { Report-Has $b $resId } 10
+    Expect-Eq 'аудит: закрытие и подтверждение' (BSql "select string_agg(event_type, ',' order by event_id) from task_audit_event where task_id = '$resId' and event_type in ('INCIDENT_OPENED','INCIDENT_RESOLVED_WITHOUT_RESULT','EXECUTION_CONFIRMED')") 'INCIDENT_OPENED,INCIDENT_RESOLVED_WITHOUT_RESULT,EXECUTION_CONFIRMED'
+
+    Step '5i. Reconciliation через HTTP diagnostics API эмулятора (ничего не исправляет)'
+    $r = Operator-Post "$b/api/operator/tasks/$taskId/reconciliations"
+    Expect-Eq 'сверка NORMAL' "$($r.Code)/$($r.Json.status)" '201/MATCHED'
+    $badStateQuery = "select t.status||'/'||o.status||'/'||(select count(*) from task_result_state r where r.task_id = t.task_id) from task t join task_outbox o on o.task_id = t.task_id where t.task_id = '$badId'"
+    $beforeBad = BSql $badStateQuery
+    $r = Operator-Post "$b/api/operator/tasks/$badId/reconciliations"
+    Expect-Eq 'сверка MALFORMED: расхождения' "$($r.Code)/$($r.Json.status)/$(Codes-Of $r.Json)" '201/DISCREPANCIES_FOUND/EXECUTED_BUT_NOT_CONFIRMED,RESULT_DISPATCH_PARKED'
+    Expect-Eq 'сверка ничего не изменила' (BSql $badStateQuery) $beforeBad
+    $r = Operator-Post "$b/api/operator/tasks/$missId/reconciliations"
+    Expect-Eq 'сверка: операции нет у эмулятора' "$($r.Code)/$($r.Json.status)/$(Codes-Of $r.Json)" '201/DISCREPANCIES_FOUND/EXTERNAL_OPERATION_MISSING'
+    Expect-Eq 'снимки сверки сохранены' (BSql "select count(*) from task_reconciliation_run where task_id in ('$taskId','$badId','$missId')") '3'
+    Expect-Code 401 'anonymous GET /api/operator/incidents' "$b/api/operator/incidents"
+    Expect-Code 403 'initiator GET /api/operator/incidents' "$b/api/operator/incidents" 'initiator' 'initiator-demo'
+    Set-Plan $e '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"NORMAL","resultRemaining":0,"resultDelayMs":0}'
 
     Step '6. Изоляция БД: backend <-/-> emulator'
     if (DcProbe @('exec', '-T', 'backend', 'getent', 'hosts', 'emulator-db')) { Fail 'backend разрешает имя emulator-db' } else { Pass 'backend не видит emulator-db в сети' }

@@ -9,8 +9,18 @@ public final class TaskRecords {
     private TaskRecords() {
     }
 
+    /**
+     * Задание вместе с проекцией результата (C05): {@code confirmedAt}/{@code confirmedSummary} — подтверждённое
+     * внешнее исполнение (только валидный COMPLETED), {@code latestIncidentState} — состояние последнего
+     * операционного инцидента.
+     */
     public record TaskRow(UUID taskId, UUID businessKey, long initiatorId, String initiatorUsername, String title,
-            String description, TaskStatus status, Instant createdAt, Instant updatedAt) {
+            String description, TaskStatus status, Instant createdAt, Instant updatedAt, Instant confirmedAt,
+            String confirmedSummary, String latestIncidentState) {
+
+        public BusinessStatus businessStatus() {
+            return BusinessStatus.of(status, confirmedAt != null, latestIncidentState);
+        }
     }
 
     public record IdempotencyRow(int fingerprintVersion, String fingerprint, UUID taskId) {

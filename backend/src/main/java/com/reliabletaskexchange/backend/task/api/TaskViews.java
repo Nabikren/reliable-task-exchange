@@ -2,6 +2,7 @@ package com.reliabletaskexchange.backend.task.api;
 
 import com.fasterxml.jackson.annotation.JsonRawValue;
 import com.reliabletaskexchange.backend.task.AuditEventType;
+import com.reliabletaskexchange.backend.task.BusinessStatus;
 import com.reliabletaskexchange.backend.task.OutboxStatus;
 import com.reliabletaskexchange.backend.task.TaskRecords.AuditEventRow;
 import com.reliabletaskexchange.backend.task.TaskRecords.OutboxRow;
@@ -23,12 +24,17 @@ public final class TaskViews {
     public record CreateTaskRequest(String title, String description) {
     }
 
-    /** Представление инициатора: без технических деталей интеграции. */
+    /**
+     * Представление инициатора: без технических деталей интеграции. {@code status} — состояние доставки (C03),
+     * {@code businessStatus} — простой бизнес-исход (C05); {@code COMPLETED} только при подтверждённом результате.
+     */
     public record InitiatorTaskView(UUID taskId, String title, String description, TaskStatus status,
+            BusinessStatus businessStatus, boolean executionConfirmed, Instant confirmedAt, String resultSummary,
             Instant createdAt, Instant updatedAt) {
 
         static InitiatorTaskView of(TaskRow row) {
             return new InitiatorTaskView(row.taskId(), row.title(), row.description(), row.status(),
+                    row.businessStatus(), row.confirmedAt() != null, row.confirmedAt(), row.confirmedSummary(),
                     row.createdAt(), row.updatedAt());
         }
     }
@@ -41,12 +47,14 @@ public final class TaskViews {
     }
 
     public record OperatorTaskView(UUID taskId, UUID businessKey, UserRef initiator, String title,
-            String description, TaskStatus status, Instant createdAt, Instant updatedAt) {
+            String description, TaskStatus status, BusinessStatus businessStatus, boolean executionConfirmed,
+            Instant confirmedAt, String latestIncidentState, Instant createdAt, Instant updatedAt) {
 
         static OperatorTaskView of(TaskRow row) {
             return new OperatorTaskView(row.taskId(), row.businessKey(),
                     new UserRef(row.initiatorId(), row.initiatorUsername()), row.title(), row.description(),
-                    row.status(), row.createdAt(), row.updatedAt());
+                    row.status(), row.businessStatus(), row.confirmedAt() != null, row.confirmedAt(),
+                    row.latestIncidentState(), row.createdAt(), row.updatedAt());
         }
     }
 

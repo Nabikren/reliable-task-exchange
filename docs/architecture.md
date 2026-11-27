@@ -28,7 +28,7 @@ flowchart LR
     fe -->|"/backend/* → proxy"| be
     fe -->|"/emulator/* → proxy"| em
     be -->|"доставка POST /api/external/tasks (HTTP)"| em
-    em -.->|"результаты POST /api/external/results<br/>(выключено до C05)"| be
+    em -.->|"результаты POST /api/external/results<br/>(C05)"| be
     be -->|"JDBC, Flyway: demo_user, task, task_idempotency,<br/>task_audit_event, task_outbox,<br/>task_delivery_attempt, task_operator_action"| bdb
     em -->|"JDBC, Flyway: emulator_setting, ext_operation,<br/>ext_delivery_attempt, ext_execution, ext_result_*"| edb
 
@@ -218,7 +218,7 @@ stateDiagram-v2
    (`RTE_EMULATOR_EXECUTION_POLL_INTERVAL`, 500 мс). Падение до commit откатывает всё; операция остаётся ACCEPTED.
 3. **Потеря ответа** (`LOSE_RESPONSE_AFTER_EXECUTION`): после commit приёма — исполнение отдельной транзакцией
    в обработчике запроса, затем ответ не отправляется (запрос удерживается `RTE_EMULATOR_LOSE_RESPONSE_HOLD`).
-4. **Отправка результата** (worker, выключен до C05): короткая транзакция захвата отправки (`for update skip
+4. **Отправка результата** (worker; в Compose включён с C05): короткая транзакция захвата отправки (`for update skip
    locked`, lease, открытая попытка) → HTTP вне транзакции (deadline `connect + request`) → CAS-завершение по
    `dispatch_id + lease_token`. `2xx` → `DELIVERED`; временный сбой (`408`/`425`/`429`/`5xx`, таймаут,
    обрыв) → `PENDING` с backoff без лимита; постоянный/протокольный отказ (прочие статусы) → терминальное
@@ -235,6 +235,47 @@ API (все — локальный демо-стенд, без аутентиф�
   диагностика (страницы 1..100, детерминированная сортировка);
 - `GET /api/health`, `GET /api/settings` — без изменений.
 
+### Inbox результатов, инциденты и сверка (C05, миграция `V4`)
+
+Три независимых понятия хранятся раздельно и не выводятся друг из друга:
+
+| Понятие | Хранение | Кто меняет |
+|---|---|---|
+| доставка задания | `task.status`, `task_outbox`, `task_delivery_attempt` (C03) | worker, ручной повтор |
+| фактическое исполнение | `task_result_state.confirmed_*` | только валидный входящий `COMPLETED` |
+| операционный инцидент | `task_incident` (поколения) | запаркованная доставка открывает; принятая доставка или оператор закрывает |
+
+| Таблица | Назначение |
+|---|---|
+| `task_result_receipt` | append-only журнал каждого HTTP-вызова callback: `arrival_seq` (sequence, берётся первым действием транзакции), тело или префикс, SHA-256, исход, извлечённые поля |
+| `task_result_message` | логическое сообщение: `UNIQUE(message_id)`, канонический отпечаток, `first_arrival_seq`; append-only |
+| `task_result_state` | проекция результата: текущее принятое сообщение (наибольший `arrival_seq`) и монотонное подтверждение; CAS по `version`, триггер запрещает откат текущего сообщения и снятие подтверждения |
+| `task_incident` | операционные инциденты: `OPEN` → `RESOLVED_WITHOUT_RESULT`/`AUTO_CLOSED`; не более одного открытого на задание; новое поколение после закрытия |
+| `task_operator_action` | общий реестр ключей `(operator, Idempotency-Key)` для ручного повтора и закрытия |
+| `task_reconciliation_run` | append-only снимки сверки: локальный снимок, выжимка ответа эмулятора, расхождения |
+
+```mermaid
+flowchart LR
+    E[emulator result sender] -->|POST /api/external/results| C[raw body, <= 16 KiB + 1]
+    C --> T1["транзакция: arrival_seq -> advisory lock(messageId) -> lock task"]
+    T1 --> R[(task_result_receipt)]
+    T1 -->|новый messageId| M[(task_result_message)]
+    M --> S[(task_result_state: current по arrival_seq, confirmed монотонно)]
+    W[delivery worker] -->|PARKED| I[(task_incident OPEN)]
+    O[operator] -->|resolve-without-result| I
+    O -->|reconciliations| RC[ReconciliationService]
+    RC -->|GET /api/diagnostics/operations/bk| D[emulator diagnostics]
+    RC --> RR[(task_reconciliation_run)]
+```
+
+Порядок блокировок — outbox → задание → инцидент (ручной повтор, завершение попытки worker, закрытие
+оператором); приём результата берёт advisory-блокировку `messageId` и затем строку задания. Все гонки
+сериализует PostgreSQL, не JVM.
+
+Сверка: короткая read-only транзакция локального снимка → HTTP к diagnostics API эмулятора вне транзакции
+(deadline `connect + request`, предел тела) → сравнение → короткая транзакция сохранения снимка и аудита.
+Ничего не исправляет; 404, таймаут и некорректный ответ — явные исходы.
+
 ### frontend
 
 - React + TypeScript (strict) + Vite. Сборка в образе `node`, runtime — `nginx` без Node.
@@ -242,7 +283,7 @@ API (все — локальный демо-стенд, без аутентиф�
   (по умолчанию относительные `/backend` и `/emulator`, их проксирует nginx; в dev — Vite).
 - Адреса upstream для nginx задаются переменными окружения контейнера `BACKEND_UPSTREAM` / `EMULATOR_UPSTREAM`.
 
-## Будущее развитие (вне C01–C04)
+## Будущее развитие (вне C01–C05)
 
-Inbox результатов (C05), reconciliation и «Считать выполненным» описаны в
+Интерфейс инициатора и оператора с Playwright (C06), массовая сверка и нагрузочные сценарии описаны в
 [requirements.md](requirements.md) и [decisions.md](decisions.md) и добавляются следующими задачами.

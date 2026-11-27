@@ -38,7 +38,7 @@ class NamespacedConfigurationTest {
     void deliverySettingsAreNamespacedAndWorkerIsOffByDefault() throws IOException {
         String yaml = Files.readString(ROOT.resolve("backend/src/main/resources/application.yml"), StandardCharsets.UTF_8);
         assertThat(yaml).contains("enabled: ${RTE_DELIVERY_ENABLED:false}");
-        String delivery = yaml.substring(yaml.indexOf("  delivery:"));
+        String delivery = yaml.substring(yaml.indexOf("  delivery:"), yaml.indexOf("  # Inbox результатов"));
         Pattern placeholder = Pattern.compile("\\$\\{([A-Z0-9_]+):");
         var m = placeholder.matcher(delivery);
         int found = 0;
@@ -50,7 +50,9 @@ class NamespacedConfigurationTest {
         // C04: в обычном Compose worker включён (эмулятор реализует контракт), в самом приложении — выключен.
         String compose = Files.readString(ROOT.resolve("docker-compose.yml"), StandardCharsets.UTF_8);
         assertThat(compose).contains("RTE_DELIVERY_ENABLED: ${RTE_DELIVERY_ENABLED:-true}")
-                .contains("RTE_EMULATOR_RESULTS_ENABLED: ${RTE_EMULATOR_RESULTS_ENABLED:-false}");
+                // C05: эмулятор отправляет результаты в backend по имени сервиса.
+                .contains("RTE_EMULATOR_RESULTS_ENABLED: ${RTE_EMULATOR_RESULTS_ENABLED:-true}")
+                .contains("RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL: ${RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL:-http://backend:8080}");
     }
 
     @Test

@@ -103,6 +103,14 @@ public class TaskService {
         return new Page<>(items, page, size, total);
     }
 
+    /** Отчёт выполненных: подтверждённые внешним COMPLETED задания инициатора. */
+    @Transactional(readOnly = true)
+    public Page<TaskRow> listCompleted(AuthenticatedUser initiator, int page, int size) {
+        long total = repository.countCompleted(initiator.id());
+        List<TaskRow> items = repository.listCompleted(initiator.id(), size, (long) page * size);
+        return new Page<>(items, page, size, total);
+    }
+
     @Transactional(readOnly = true)
     public TaskRow getOwn(AuthenticatedUser initiator, UUID taskId) {
         // Чужое задание неотличимо от несуществующего.

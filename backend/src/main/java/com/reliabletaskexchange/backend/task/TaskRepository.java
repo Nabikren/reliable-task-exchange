@@ -25,7 +25,17 @@ public class TaskRepository {
 
     private static final String TASK_COLUMNS = """
             t.task_id, t.business_key, t.initiator_id, u.username as initiator_username, t.title, t.description,
-            t.status, t.created_at, t.updated_at
+            t.status, t.created_at, t.updated_at, r.confirmed_at, cm.details as confirmed_summary,
+            inc.state as incident_state
+            """;
+
+    /** Задание + проекция результата и последний инцидент (C05). */
+    private static final String TASK_FROM = """
+             from task t join demo_user u on u.id = t.initiator_id
+             left join task_result_state r on r.task_id = t.task_id
+             left join task_result_message cm on cm.message_id = r.confirmed_message_id
+             left join lateral (select i.state from task_incident i where i.task_id = t.task_id
+                                order by i.generation desc limit 1) inc on true
             """;
 
     private static final RowMapper<TaskRow> TASK_ROW = (rs, n) -> new TaskRow(
@@ -37,7 +47,10 @@ public class TaskRepository {
             rs.getString("description"),
             TaskStatus.valueOf(rs.getString("status")),
             instant(rs, "created_at"),
-            instant(rs, "updated_at"));
+            instant(rs, "updated_at"),
+            nullableInstant(rs, "confirmed_at"),
+            rs.getString("confirmed_summary"),
+            rs.getString("incident_state"));
 
     private final JdbcClient jdbc;
 
@@ -139,7 +152,7 @@ public class TaskRepository {
     }
 
     public Optional<TaskRow> findTask(UUID taskId) {
-        return jdbc.sql("select " + TASK_COLUMNS + " from task t join demo_user u on u.id = t.initiator_id"
+        return jdbc.sql("select " + TASK_COLUMNS + TASK_FROM
                         + " where t.task_id = :taskId")
                 .param("taskId", taskId)
                 .query(TASK_ROW)
@@ -147,7 +160,7 @@ public class TaskRepository {
     }
 
     public Optional<TaskRow> findOwnTask(UUID taskId, long initiatorId) {
-        return jdbc.sql("select " + TASK_COLUMNS + " from task t join demo_user u on u.id = t.initiator_id"
+        return jdbc.sql("select " + TASK_COLUMNS + TASK_FROM
                         + " where t.task_id = :taskId and t.initiator_id = :initiatorId")
                 .param("taskId", taskId)
                 .param("initiatorId", initiatorId)
@@ -156,7 +169,7 @@ public class TaskRepository {
     }
 
     public List<TaskRow> listOwnTasks(long initiatorId, int limit, long offset) {
-        return jdbc.sql("select " + TASK_COLUMNS + " from task t join demo_user u on u.id = t.initiator_id"
+        return jdbc.sql("select " + TASK_COLUMNS + TASK_FROM
                         + " where t.initiator_id = :initiatorId"
                         + " order by t.created_at desc, t.task_id desc limit :limit offset :offset")
                 .param("initiatorId", initiatorId)
@@ -164,6 +177,28 @@ public class TaskRepository {
                 .param("offset", offset)
                 .query(TASK_ROW)
                 .list();
+    }
+
+    /** Отчёт выполненных: только задания инициатора с подтверждённым внешним исполнением. */
+    public List<TaskRow> listCompleted(long initiatorId, int limit, long offset) {
+        return jdbc.sql("select " + TASK_COLUMNS + TASK_FROM
+                        + " where t.initiator_id = :initiatorId and r.confirmed_at is not null"
+                        + " order by r.confirmed_at desc, t.task_id desc limit :limit offset :offset")
+                .param("initiatorId", initiatorId)
+                .param("limit", limit)
+                .param("offset", offset)
+                .query(TASK_ROW)
+                .list();
+    }
+
+    public long countCompleted(long initiatorId) {
+        return jdbc.sql("""
+                select count(*) from task t join task_result_state r on r.task_id = t.task_id
+                where t.initiator_id = :initiatorId and r.confirmed_at is not null
+                """)
+                .param("initiatorId", initiatorId)
+                .query(Long.class)
+                .single();
     }
 
     public long countOwnTasks(long initiatorId) {
@@ -174,7 +209,7 @@ public class TaskRepository {
     }
 
     public List<TaskRow> listAllTasks(int limit, long offset) {
-        return jdbc.sql("select " + TASK_COLUMNS + " from task t join demo_user u on u.id = t.initiator_id"
+        return jdbc.sql("select " + TASK_COLUMNS + TASK_FROM
                         + " order by t.created_at desc, t.task_id desc limit :limit offset :offset")
                 .param("limit", limit)
                 .param("offset", offset)

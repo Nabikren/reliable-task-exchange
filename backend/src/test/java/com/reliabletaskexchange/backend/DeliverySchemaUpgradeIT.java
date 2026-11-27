@@ -38,7 +38,7 @@ class DeliverySchemaUpgradeIT {
                 + " available_at, created_at) values ('" + TASK + "', '" + BK + "', 'TASK_DELIVERY', 1,"
                 + " '{\"schemaVersion\": 1}', 'PENDING', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z')");
 
-        MigrateResult upgrade = flyway(null).migrate();
+        MigrateResult upgrade = flyway("3").migrate();
 
         assertThat(upgrade.migrationsExecuted).isEqualTo(1);
         assertThat(upgrade.targetSchemaVersion).isEqualTo("3");
@@ -75,7 +75,8 @@ class DeliverySchemaUpgradeIT {
                 + " values ('" + TASK + "', 'TASK_COMPLETED', 'SYSTEM', now())"))
                 .hasMessageContaining("task_audit_event_type_check");
 
-        assertThat(flyway(null).migrate().migrationsExecuted).isZero();
+        // Повторный migrate до V3 ничего не делает (V4 проверяет ResultSchemaUpgradeIT).
+        assertThat(flyway("3").migrate().migrationsExecuted).isZero();
     }
 
     private static Flyway flyway(String target) {

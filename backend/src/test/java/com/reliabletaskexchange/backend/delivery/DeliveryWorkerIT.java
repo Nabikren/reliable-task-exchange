@@ -323,7 +323,8 @@ class DeliveryWorkerIT {
             assertThat(attempts(taskId)).singleElement().satisfies(a -> assertThat(a)
                     .containsEntry("outcome", "PERMANENT_ERROR").containsEntry("http_status", status));
             assertThat(taskStatus(taskId)).isEqualTo("DELIVERY_PROBLEM");
-            assertThat(auditTypes(taskId)).endsWith("DELIVERY_PARKED");
+            // C05: запаркованная доставка открывает операционный инцидент.
+            assertThat(auditTypes(taskId)).endsWith("DELIVERY_PARKED", "INCIDENT_OPENED");
         }
         int sent = STUB.received().size();
         CLOCK.advance(Duration.ofDays(365));

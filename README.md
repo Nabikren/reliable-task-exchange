@@ -6,12 +6,17 @@
 
 ## Статус
 
-**Этап C04 (+ коррекция C04R1) — сохраняемый эмулятор внешней системы.** Поверх C01–C03 (идемпотентное создание заданий,
+**Этап C05 — inbox результатов, подтверждённое исполнение, операторское закрытие и сверка.** Backend
+принимает результаты эмулятора (`POST /api/external/results`), хранит каждый вызов, определяет текущее сообщение
+по порядку получения и монотонно подтверждает исполнение только валидным `COMPLETED`; инициатор видит простой
+бизнес-исход и отчёт выполненных, оператор — очередь инцидентов, закрытие без результата и сверку с эмулятором
+через его API. **Подтверждение доставки ≠ исполнение; операторское закрытие ≠ исполнение.**
+
+Этап C04 (+ коррекция C04R1) — сохраняемый эмулятор внешней системы. Поверх C01–C03 (идемпотентное создание заданий,
 outbox worker с lease, новым `attempt_id` на каждую отправку и бесконечными повторами) эмулятор стал
 самостоятельным внешним сервисом со своей PostgreSQL: принимает задания по контракту v1, отделяет принятие от
 фактического исполнения, исполняет каждый `businessKey` не более одного раза, детерминированно воспроизводит
-сбои и сохраняет результаты для будущего callback C05. В обычном Compose доставка **включена**, отправка
-результатов — выключена до C05 (см. «Ограничения этапа C04»). C04R1: конфликт идентичности не маскируется
+сбои и сохраняет результаты. В обычном Compose включены и доставка, и отправка результатов (C05). C04R1: конфликт идентичности не маскируется
 fault, постоянный отказ получателя результата терминален (`PARKED`), таймауты callback классифицируются точно,
 а опубликованные порты стенда по умолчанию слушают только `127.0.0.1`.
 
@@ -316,11 +321,57 @@ curl -s -X POST $E/reset                                      # NORMAL
 | `RTE_EMULATOR_EXECUTION_ENABLED` | `true` | фоновое исполнение принятых операций |
 | `RTE_EMULATOR_EXECUTION_POLL_INTERVAL` / `_BATCH_SIZE` | `500ms` / `20` | частота и пакет исполнителя |
 | `RTE_EMULATOR_LOSE_RESPONSE_HOLD` | `20s` | удержание запроса без ответа (больше таймаута backend) |
-| `RTE_EMULATOR_RESULTS_ENABLED` | `false` | отправка результатов в backend (до C05 — выключено) |
+| `RTE_EMULATOR_RESULTS_ENABLED` | `false` (Compose: `true`) | отправка результатов в backend |
 | `RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL` | `http://localhost:8080` (Compose: `http://backend:8080`) | получатель результатов |
 | `RTE_EMULATOR_RESULTS_CONNECT_TIMEOUT` / `_REQUEST_TIMEOUT` | `2s` / `5s` | таймауты отправки результата |
 | `RTE_EMULATOR_RESULTS_BACKOFF_BASE` / `_CAP` | `1s` / `1m` | повторы временных сбоев отправки (без лимита); постоянный отказ (`3xx`, `4xx` кроме `408`/`425`/`429`) → `PARKED` без повторов |
 | `RTE_HOST_BIND_ADDRESS` (Compose) | `127.0.0.1` | адрес хоста для портов frontend/backend/emulator; `0.0.0.0` — LAN-демо без аутентификации |
+
+## Результаты, отчёт, инциденты и сверка (C05)
+
+Нормальный поток: инициатор создаёт задание → worker доставляет (`DELIVERY_ACCEPTED` — только приём) → эмулятор
+исполняет → result sender эмулятора вызывает `POST /api/external/results` → backend подтверждает исполнение →
+задание `COMPLETED` в бизнес-статусе и в отчёте выполненных. Контракт callback и коды ответов —
+[result-api.md](docs/result-api.md), все эндпоинты — [external-api.md](docs/external-api.md).
+
+```bash
+B=http://localhost:8080
+curl -s -u initiator:initiator-demo $B/api/initiator/tasks/<taskId>          # businessStatus, executionConfirmed (gitleaks:allow)
+curl -s -u initiator:initiator-demo "$B/api/initiator/reports/completed?size=20"   # только подтверждённые (gitleaks:allow)
+curl -s -u operator:operator-demo   $B/api/operator/tasks/<taskId>/result     # доставка, текущее/подтверждённое, receipts (gitleaks:allow)
+curl -s -u operator:operator-demo   "$B/api/operator/result-receipts?size=20" # все вызовы callback, без тела (gitleaks:allow)
+curl -s -u operator:operator-demo   $B/api/operator/incidents                  # очередь внимания (gitleaks:allow)
+R='{"reason":"Партнёр подтвердил вне системы"}'
+curl -s -u operator:operator-demo -X POST -H 'Idempotency-Key: close-1' -H 'Content-Type: application/json' -d "$R" $B/api/operator/tasks/<taskId>/resolve-without-result  # gitleaks:allow
+curl -s -u operator:operator-demo -X POST $B/api/operator/tasks/<taskId>/reconciliations   # снимок сверки (gitleaks:allow)
+```
+
+| `businessStatus` | Когда |
+|---|---|
+| `IN_PROGRESS` | доставляется, принято внешней системой или ожидает результата (в том числе после позднего `STARTED`) |
+| `ACTION_REQUIRED` | открыт операционный инцидент (запаркованная доставка) |
+| `COMPLETED` | получен валидный внешний `COMPLETED` — единственное основание для отчёта выполненных |
+| `CLOSED_WITHOUT_RESULT` | оператор закрыл инцидент без внешнего результата; исполнение **не** подтверждено |
+
+- Закрытие без результата: только `OPERATOR`, причина 1..500 символов, идемпотентность по `Idempotency-Key`,
+  автор/время/причина/состояния/ссылка на ключ — в аудите. Задание исчезает из очереди, но не попадает в отчёт;
+  поздний настоящий `COMPLETED` затем подтверждает исполнение. Ручной повтор C03 остаётся доступным; новая
+  проблема после закрытия открывает инцидент нового поколения.
+- Сверка читает `GET /api/diagnostics/operations/{businessKey}` эмулятора (таймауты и предел тела —
+  `RTE_RECONCILIATION_*`), сравнивает идентичность, `attemptId`, внешний `executionCount`, подтверждение и
+  состояние отправки результата и сохраняет неизменяемый снимок со статусом `MATCHED`/`DISCREPANCIES_FOUND`/
+  `EXTERNAL_UNAVAILABLE`. Коды расхождений: `EXTERNAL_OPERATION_MISSING`, `BUSINESS_KEY_MISMATCH`,
+  `TASK_ID_MISMATCH`, `ACKNOWLEDGED_ATTEMPT_MISSING_EXTERNALLY`, `EXTERNAL_ATTEMPT_UNKNOWN_TO_BACKEND`,
+  `EXECUTION_COUNT_ANOMALY`, `CONFIRMED_WITHOUT_EXTERNAL_EXECUTION`, `EXECUTED_BUT_NOT_CONFIRMED`,
+  `RESULT_DISPATCH_PARKED`, `RESULT_DISPATCH_PENDING`, `ACCEPTED_EXTERNALLY_DELIVERY_NOT_ACKNOWLEDGED`.
+  Сверка **ничего не исправляет**.
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `RTE_RESULTS_MAX_BODY_BYTES` / `_STORED_PREFIX_BYTES` | `16384` / `1024` | предел тела callback и сохраняемый префикс oversized-тела |
+| `RTE_RECONCILIATION_EMULATOR_BASE_URL` | `http://localhost:8081` (Compose: `http://emulator:8081`) | diagnostics API эмулятора, без учётных данных |
+| `RTE_RECONCILIATION_CONNECT_TIMEOUT` / `_REQUEST_TIMEOUT` | `2s` / `5s` | весь обмен ограничен connect + request |
+| `RTE_RECONCILIATION_MAX_RESPONSE_BYTES` | `262144` | предел тела ответа diagnostics |
 
 ## Тесты и проверки
 
@@ -353,7 +404,10 @@ scripts/verify.sh
    проверкой `executionCount = 1` через API и SQL emulator-db, smoke потери ответа после исполнения (первая
    попытка `UNKNOWN`, повтор с новым `attemptId` и тем же `businessKey`, `ACKNOWLEDGED`, одно исполнение),
    `restart` и `down`/`up` без `-v` с проверкой маркерных записей, неизменной истории Flyway, повтора submit,
-   внешних операций, попыток, числа исполнений и fault plan эмулятора. В конце проверочный стек удаляется
+   внешних операций, попыток, числа исполнений и fault plan эмулятора; сценарии C05 на настоящих backend +
+   emulator + двух PostgreSQL: `NORMAL` (подтверждение и отчёт), потеря ответа (одно подтверждение), `DUPLICATE`,
+   `OLD_AFTER_NEW`, `MALFORMED` (receipt `4xx`, отправка `PARKED` без цикла), закрытие без результата с поздним
+   `COMPLETED` и сверка (`MATCHED` и два расхождения). В конце проверочный стек удаляется
    вместе со своими volume; рабочий стек не затрагивается.
 
 Тесты заданий C02 (`backend/src/test/java/.../task`):
@@ -396,6 +450,18 @@ retry:
 | `EmulatorSchemaUpgradeIT`, `EmulatorMigrationIT` | `V2` поверх `V1`, `V3` поверх `V2` с существующими result-данными, свежая схема `V1..V3`, `flyway validate`, только собственные таблицы |
 | `IncomingTaskTest` | разбор и валидация контракта v1, отпечаток |
 
+Тесты C05 (`backend/src/test/java/...`) — реальный PostgreSQL, callback сырыми байтами через настоящий HTTP,
+diagnostics эмулятора — локальный HTTP-сервер:
+
+| Тест | Что доказывает |
+|---|---|
+| `IncomingResultTest` | строгая валидация v1 и канонический отпечаток (пробелы, порядок полей, смещение, trim) |
+| `ResultInboxIT` | callback без пользовательской аутентификации; malformed и oversized (2 MiB, прочитано 4097 байт) сохраняются; unknown `businessKey`/schema; replay `200` и conflict `409`; порядок получения против внешнего времени и обратного порядка commit; монотонное подтверждение; 16 одновременных дублей → одно сообщение и одно подтверждение; разные сообщения одного задания; append-only |
+| `ResolutionIT` | закрытие без результата: очередь, отчёт, бизнес-статус, аудит, поздний `COMPLETED`; идемпотентность и переиспользование ключа (в том числе с ручным повтором); валидация и роли; 10 одновременных кликов; гонка с настоящим `COMPLETED`; переоткрытие новым поколением; отчёт — только свои подтверждённые, стабильная пагинация |
+| `ReconciliationIT` | `MATCHED`, расхождения со стабильными кодами, несовпадение идентичности, 404, таймаут в пределах deadline, неразбираемый/слишком большой ответ, `500`; снимки неизменны, состояние не меняется; только оператор |
+| `ResultSchemaUpgradeIT`, `BackendMigrationIT` | `V4` поверх реальной `V1..V3` с данными (запаркованная доставка → открытый инцидент), свежая `V1..V4`, `flyway validate`, новые ограничения |
+| `ResultRestartIT` | inbox, подтверждение, закрытие оператором и снимок сверки переживают перезапуск; повтор после рестарта — дубль |
+
 Сквозной сценарий «настоящий backend C03 + настоящий эмулятор» (нормальная доставка и потеря ответа после
 исполнения) проверяется Compose-smoke в `scripts/verify.*`: в одном Maven-модуле два приложения не запускаются,
 потому что classpath backend (миграции, security) попал бы в контекст эмулятора.
@@ -418,7 +484,8 @@ npm run dev                  # Vite dev server :5173, проксирует /back
 - Flyway применяется автоматически при старте каждого сервиса, каждый — к своей БД и со своей
   `flyway_schema_history`.
 - backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`,
-  `V2__tasks_idempotency_audit_outbox.sql`, `V3__delivery_worker_attempts.sql`).
+  `V2__tasks_idempotency_audit_outbox.sql`, `V3__delivery_worker_attempts.sql`,
+  `V4__result_inbox_incidents_reconciliation.sql`).
 - emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`,
   `V2__external_operations_faults_results.sql`, `V3__result_dispatch_parked.sql`).
 - Новые изменения — только новыми файлами `V<N>__<описание>.sql`; применённые миграции не редактируются.
@@ -436,11 +503,14 @@ docker compose up -d --wait   # повторный запуск с теми же
 `docker compose down -v` **удаляет** volume `backend-db-data` и `emulator-db-data` со всеми данными.
 Используйте только для намеренного сброса.
 
-## Ограничения этапа C04
+## Ограничения этапа C05
 
-- Backend ещё не принимает результаты (`POST /api/external/results` — C05), поэтому отправка результатов
-  эмулятора выключена: сообщения сохраняются в result outbox и видны через диагностику. Inbox,
-  reconciliation и «Считать выполненным» — следующие этапы; `DELIVERY_ACCEPTED` — только подтверждение приёма.
+- Callback результатов не аутентифицирован (service-to-service во внутренней сети Compose); при
+  `RTE_HOST_BIND_ADDRESS=0.0.0.0` его, как и control API эмулятора, может вызвать любой узел сети.
+- Инцидент открывается только запаркованной доставкой; «результат не пришёл за N минут» как отдельная проблема и
+  ручной повтор припаркованной отправки результата — не реализованы.
+- Сверка — одно задание за запрос; массовая сверка и расписание — следующие этапы.
+- Журнал receipt и снимки сверки растут без политики хранения (демо-стенд).
 - Control и diagnostics API эмулятора — локальный демонстрационный механизм без аутентификации, не production API;
   поэтому порты стенда по умолчанию слушают только `127.0.0.1` (`RTE_HOST_BIND_ADDRESS`).
 - Ручного повтора припаркованной (`PARKED`) отправки результата нет: такая отправка и следующие отправки той же

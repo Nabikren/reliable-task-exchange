@@ -1,4 +1,4 @@
-# Reliable Task Exchange — локальный стек (этапы C01–C04R1).
+# Reliable Task Exchange — локальный стек (этапы C01–C05).
 # Запуск: docker compose up -d --build --wait
 # Остановка без потери данных: docker compose down   (данные удаляет только явный `down -v`)
 #
@@ -66,6 +66,10 @@ services:
       RTE_DELIVERY_EXTERNAL_BASE_URL: ${RTE_DELIVERY_EXTERNAL_BASE_URL:-http://emulator:8081}
       RTE_DELIVERY_CONNECT_TIMEOUT: ${RTE_DELIVERY_CONNECT_TIMEOUT:-2s}
       RTE_DELIVERY_REQUEST_TIMEOUT: ${RTE_DELIVERY_REQUEST_TIMEOUT:-10s}
+      # C05: сверка читает только HTTP diagnostics API эмулятора (без доступа к его БД).
+      RTE_RECONCILIATION_EMULATOR_BASE_URL: ${RTE_RECONCILIATION_EMULATOR_BASE_URL:-http://emulator:8081}
+      RTE_RECONCILIATION_CONNECT_TIMEOUT: ${RTE_RECONCILIATION_CONNECT_TIMEOUT:-2s}
+      RTE_RECONCILIATION_REQUEST_TIMEOUT: ${RTE_RECONCILIATION_REQUEST_TIMEOUT:-5s}
     depends_on:
       backend-db:
         condition: service_healthy
@@ -94,9 +98,8 @@ services:
       # Control/diagnostics API эмулятора — только локальный демо-стенд (без аутентификации).
       RTE_EMULATOR_EXECUTION_ENABLED: ${RTE_EMULATOR_EXECUTION_ENABLED:-true}
       RTE_EMULATOR_LOSE_RESPONSE_HOLD: ${RTE_EMULATOR_LOSE_RESPONSE_HOLD:-20s}
-      # Отправка результатов выключена до появления POST /api/external/results в backend (C05);
-      # сформированные результаты остаются в result outbox эмулятора и доступны через диагностику.
-      RTE_EMULATOR_RESULTS_ENABLED: ${RTE_EMULATOR_RESULTS_ENABLED:-false}
+      # C05: эмулятор отправляет результаты в backend (POST /api/external/results) по имени сервиса.
+      RTE_EMULATOR_RESULTS_ENABLED: ${RTE_EMULATOR_RESULTS_ENABLED:-true}
       RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL: ${RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL:-http://backend:8080}
     depends_on:
       emulator-db:
