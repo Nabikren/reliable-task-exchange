@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react';
-import { fetchHealth, type ServiceState } from './api/health';
+import { HEALTH_TIMEOUT_MS, fetchHealth, type ServiceState } from './api/health';
 
 export interface ServiceHealth {
   state: ServiceState;
   checkedAt: string | null;
 }
 
-export function useServiceHealth(baseUrl: string, intervalMs = 15000): ServiceHealth {
+/**
+ * Опрос health без перекрытий: следующий запрос планируется только после завершения предыдущего (каждый ограничен
+ * собственным deadline). Размонтирование отменяет текущий запрос и не планирует новый.
+ */
+export function useServiceHealth(baseUrl: string, intervalMs = 15000, timeoutMs = HEALTH_TIMEOUT_MS): ServiceHealth {
   const [health, setHealth] = useState<ServiceHealth>({ state: 'CHECKING', checkedAt: null });
 
   useEffect(() => {
@@ -15,12 +19,13 @@ export function useServiceHealth(baseUrl: string, intervalMs = 15000): ServiceHe
 
     const poll = async () => {
       try {
-        const result = await fetchHealth(baseUrl, controller.signal);
+        const result = await fetchHealth(baseUrl, controller.signal, timeoutMs);
+        if (controller.signal.aborted) return;
         setHealth(result);
       } catch {
         return; // запрос отменён при размонтировании
       }
-      timer = setTimeout(() => void poll(), intervalMs);
+      if (!controller.signal.aborted) timer = setTimeout(() => void poll(), intervalMs);
     };
     void poll();
 
@@ -28,7 +33,7 @@ export function useServiceHealth(baseUrl: string, intervalMs = 15000): ServiceHe
       controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [baseUrl, intervalMs]);
+  }, [baseUrl, intervalMs, timeoutMs]);
 
   return health;
 }

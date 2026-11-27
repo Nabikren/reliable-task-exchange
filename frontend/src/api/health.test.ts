@@ -27,3 +27,30 @@ describe('fetchHealth', () => {
     await expect(fetchHealth('/backend')).resolves.toEqual({ state: 'UNREACHABLE', checkedAt: null });
   });
 });
+
+describe('fetchHealth: deadline полного обмена', () => {
+  const stalled = () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"status":"UP"'));
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  it('зависшее тело → UNREACHABLE по собственному deadline', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(stalled()));
+    const started = Date.now();
+    await expect(fetchHealth('/backend', undefined, 40)).resolves.toEqual({ state: 'UNREACHABLE', checkedAt: null });
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it('внешняя отмена во время чтения тела → AbortError, а не результат', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(stalled()));
+    const external = new AbortController();
+    const pending = fetchHealth('/backend', external.signal, 5000);
+    setTimeout(() => external.abort(), 20);
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});

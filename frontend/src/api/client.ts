@@ -107,6 +107,40 @@ async function readBody(response: Response): Promise<unknown> {
   }
 }
 
+/**
+ * Ожидание promise, прерываемое сигналом. Браузерный fetch сам обрывает поток по сигналу, но ждать этого не
+ * обязательно: deadline соблюдается даже для источника, который сигнал игнорирует.
+ */
+export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Прекратить чтение потока тела; заблокированный или уже закрытый поток игнорируется. */
+export function cancelBody(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => undefined);
+  } catch {
+    // поток уже заблокирован читателем — его оборвёт отмена fetch
+  }
+}
+
 export class ApiClient {
   private readonly deps: ClientDeps;
 
@@ -115,6 +149,8 @@ export class ApiClient {
   }
 
   async request<T>(path: string, options: RequestOptions = {}): Promise<ApiResponse<T>> {
+    // Один deadline на весь обмен: соединение, заголовки и полное чтение тела. Timer и слушатель внешней отмены
+    // снимаются ровно один раз — в finally после чтения тела (или ошибки), а не после получения заголовков.
     const controller = new AbortController();
     const timeoutMs = options.timeoutMs ?? this.deps.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     let timedOut = false;
@@ -128,39 +164,56 @@ export class ApiClient {
       if (external.aborted) controller.abort();
       else external.addEventListener('abort', onExternalAbort, { once: true });
     }
+    const failure = (status?: number) =>
+      new ApiError({
+        kind: timedOut ? 'timeout' : external?.aborted ? 'aborted' : 'network',
+        ...(status !== undefined ? { status } : {}),
+      });
 
     const headers: Record<string, string> = { Accept: 'application/json, application/problem+json', ...options.headers };
     const authorization = options.authorization ?? (options.anonymous ? null : this.deps.getAuthorization());
     if (authorization) headers.Authorization = authorization;
     if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
-    let response: Response;
     try {
-      response = await fetch(`${this.deps.baseUrl}${path}`, {
-        method: options.method ?? 'GET',
-        headers,
-        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-        signal: controller.signal,
-        credentials: 'omit',
-        cache: 'no-store',
-      });
-    } catch {
-      if (timedOut) throw new ApiError({ kind: 'timeout' });
-      if (external?.aborted) throw new ApiError({ kind: 'aborted' });
-      throw new ApiError({ kind: 'network' });
+      let response: Response;
+      try {
+        response = await untilAborted(
+          fetch(`${this.deps.baseUrl}${path}`, {
+            method: options.method ?? 'GET',
+            headers,
+            ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+            signal: controller.signal,
+            credentials: 'omit',
+            cache: 'no-store',
+          }),
+          controller.signal,
+        );
+      } catch {
+        throw failure();
+      }
+
+      let body: unknown;
+      try {
+        body = await untilAborted(readBody(response), controller.signal);
+      } catch {
+        // Тело зависло или оборвалось после заголовков: поток отменяется; для изменяющих запросов исход неизвестен.
+        cancelBody(response);
+        throw failure(response.status);
+      }
+      return this.interpret<T>(response, body, authorization, options);
     } finally {
       clearTimeout(timer);
       external?.removeEventListener('abort', onExternalAbort);
     }
+  }
 
-    let body: unknown;
-    try {
-      body = await readBody(response);
-    } catch {
-      // Тело оборвалось после заголовков: для изменяющих запросов исход тоже неизвестен.
-      throw new ApiError({ kind: external?.aborted ? 'aborted' : 'network', status: response.status });
-    }
-
+  private interpret<T>(
+    response: Response,
+    body: unknown,
+    authorization: string | null,
+    options: RequestOptions,
+  ): ApiResponse<T> {
     if (!response.ok) {
       const problem = isRecord(body) ? body : {};
       if (response.status === 401 && authorization && options.authorization === undefined) {
