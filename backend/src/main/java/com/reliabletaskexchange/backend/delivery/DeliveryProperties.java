@@ -14,9 +14,9 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param workerId         идентификатор экземпляра в lease; пусто — имя хоста + случайный суффикс
  * @param pollInterval     пауза между тиками планировщика
  * @param batchSize        максимум записей за один тик (каждая захватывается непосредственно перед отправкой)
- * @param leaseDuration    срок lease; обязан превышать connectTimeout + requestTimeout
+ * @param leaseDuration    срок lease; обязан превышать {@link #exchangeDeadline()} + {@link #COMPLETION_ALLOWANCE}
  * @param connectTimeout   таймаут установления соединения
- * @param requestTimeout   таймаут ожидания ответа после отправки
+ * @param requestTimeout   таймаут ответа: и заголовков, и полного тела (общий deadline обмена — см. exchangeDeadline)
  */
 @ConfigurationProperties(prefix = "rte.delivery")
 public record DeliveryProperties(
@@ -31,6 +31,12 @@ public record DeliveryProperties(
         @DefaultValue Backoff backoff) {
 
     public static final String EXTERNAL_TASKS_PATH = "/api/external/tasks";
+
+    /**
+     * Допуск сверх deadline HTTP-обмена до истечения lease: отмена exchange, планирование потоков и короткая
+     * транзакция завершения попытки. Lease обязана покрывать полный worst-case вызов плюс этот допуск.
+     */
+    public static final Duration COMPLETION_ALLOWANCE = Duration.ofSeconds(2);
 
     /**
      * Capped exponential backoff: {@code min(cap, base * 2^(n-1))}, затем jitter — равномерное уменьшение
@@ -57,10 +63,20 @@ public record DeliveryProperties(
         require(positive(pollInterval), "rte.delivery.poll-interval must be positive");
         require(positive(connectTimeout), "rte.delivery.connect-timeout must be positive");
         require(positive(requestTimeout), "rte.delivery.request-timeout must be positive");
-        require(positive(leaseDuration) && leaseDuration.compareTo(connectTimeout.plus(requestTimeout)) > 0,
-                "rte.delivery.lease-duration must exceed connect-timeout + request-timeout");
+        require(positive(leaseDuration)
+                        && leaseDuration.compareTo(connectTimeout.plus(requestTimeout).plus(COMPLETION_ALLOWANCE)) > 0,
+                "rte.delivery.lease-duration must exceed connect-timeout + request-timeout + "
+                        + COMPLETION_ALLOWANCE.toSeconds() + "s");
         workerId = workerId == null ? "" : workerId.strip();
         require(workerId.length() <= 100, "rte.delivery.worker-id must be at most 100 characters");
+    }
+
+    /**
+     * Верхняя граница одного HTTP-обмена в {@link ExternalTaskClient}: соединение, отправка, заголовки и полное
+     * тело ответа. По её истечении обмен отменяется.
+     */
+    public Duration exchangeDeadline() {
+        return connectTimeout.plus(requestTimeout);
     }
 
     public URI externalTasksUri() {

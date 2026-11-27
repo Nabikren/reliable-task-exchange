@@ -33,7 +33,10 @@ Accept: application/json
 
 Аутентификации нет (внутренняя сеть стенда). Учётные данные пользователей backend никогда не передаются.
 Таймауты на стороне backend: соединение `RTE_DELIVERY_CONNECT_TIMEOUT` (2 с), ответ
-`RTE_DELIVERY_REQUEST_TIMEOUT` (10 с).
+`RTE_DELIVERY_REQUEST_TIMEOUT` (10 с). Весь обмен — соединение, заголовки **и полное тело ответа** —
+ограничен общим deadline `connect + request`; если тело `202` не завершилось к этому моменту, обмен
+отменяется (соединение закрывается) с исходом `UNKNOWN`/`RESPONSE_BODY_TIMEOUT`. Тело неуспешных статусов
+не читается.
 
 ## Успешный ответ — только `202 Accepted`
 
@@ -60,7 +63,7 @@ Content-Type: application/json
 |---|---|---|
 | `ACKNOWLEDGED` | корректный `202` (см. выше) | outbox `ACKNOWLEDGED`, задание `DELIVERY_ACCEPTED`; больше не отправляется |
 | `RETRYABLE_ERROR` | отказ/таймаут соединения (запрос не ушёл), `408`, `425`, `429`, `5xx` | повтор с capped exponential backoff и jitter, без лимита числа попыток |
-| `UNKNOWN` | таймаут ответа, обрыв/reset после отправки, тело `202` не дочитано | сервис мог исполнить операцию — повтор с новым `attemptId` и тем же `businessKey` |
+| `UNKNOWN` | таймаут ответа, обрыв/reset после отправки, тело `202` оборвалось (`RESPONSE_BODY_LOST`) или не завершилось к deadline (`RESPONSE_BODY_TIMEOUT`) | сервис мог исполнить операцию — повтор с новым `attemptId` и тем же `businessKey` |
 | `PERMANENT_ERROR` | `400`, `409`, `422` | parking: outbox `PARKED`, задание `DELIVERY_PROBLEM`; только ручной повтор |
 | `PROTOCOL_ERROR` | `202` с пустым, неразбираемым, слишком большим телом, `accepted ≠ true`, чужие `businessKey`/`attemptId`; любой другой статус (`200`, `201`, `204`, `3xx`, `401`, `403`, `404`, …) | parking, как содержательный отказ |
 

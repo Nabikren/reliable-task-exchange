@@ -226,10 +226,9 @@ class DeliveryWorkerIT {
     @Test
     void connectFailureIsRetryable() throws Exception {
         UUID taskId = createTask("Нет соединения", "D");
-        DeliveryWorker offline = new DeliveryWorker(transactions,
-                new ExternalTaskClient(properties.withExternalBaseUrl(closedPortUrl())), "worker-offline", 10);
-
-        offline.tick();
+        try (ExternalTaskClient offlineClient = new ExternalTaskClient(properties.withExternalBaseUrl(closedPortUrl()))) {
+            new DeliveryWorker(transactions, offlineClient, "worker-offline", 10).tick();
+        }
 
         // Отказ в соединении (на Windows может проявиться как таймаут connect): запрос точно не отправлен.
         assertThat(attempts(taskId)).singleElement().satisfies(a -> {
@@ -274,6 +273,40 @@ class DeliveryWorkerIT {
                 "DELIVERY_ATTEMPT_STARTED", "DELIVERY_RETRY_SCHEDULED",
                 "DELIVERY_ATTEMPT_STARTED", "DELIVERY_RETRY_SCHEDULED",
                 "DELIVERY_ATTEMPT_STARTED", "DELIVERY_ACKNOWLEDGED");
+    }
+
+    // C03R1: 202 и заголовки сразу, тело не завершается ----------------------------------------------------
+
+    @Test
+    void stalledSuccessBodyIsBoundedUnknownAndRetriedWithNewAttemptId() {
+        UUID taskId = createTask("Зависшее тело", "D");
+        STUB.enqueue(Behavior.stallBodyAfterHeaders(202), Behavior.accept());
+
+        DeliveryWorker.TickResult tick = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                client.exchangeDeadline().plusSeconds(3), () -> worker.tick());
+
+        assertThat(tick.delivered()).isEqualTo(1);
+        assertThat(attempts(taskId)).singleElement().satisfies(a -> assertThat(a)
+                .containsEntry("outcome", "UNKNOWN").containsEntry("error_code", "RESPONSE_BODY_TIMEOUT")
+                .containsEntry("http_status", 202));
+        assertThat(outbox(taskId)).containsEntry("status", "PENDING").containsEntry("lease_token", null)
+                .containsEntry("acknowledged_at", null).containsEntry("last_error_code", "RESPONSE_BODY_TIMEOUT");
+        assertThat(taskStatus(taskId)).isEqualTo("PENDING_DELIVERY");
+        assertThat(auditTypes(taskId)).endsWith("DELIVERY_RETRY_SCHEDULED").doesNotContain("DELIVERY_ACKNOWLEDGED");
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+            while (STUB.activeExchanges() > 0) {
+                Thread.sleep(10);
+            }
+        });
+
+        CLOCK.advance(Duration.ofSeconds(1));
+        worker.tick();
+        assertThat(outbox(taskId)).containsEntry("status", "ACKNOWLEDGED");
+        List<Received> received = STUB.received();
+        assertThat(received).hasSize(2);
+        assertThat(received.get(1).json("$.attemptId")).isNotEqualTo(received.get(0).json("$.attemptId"));
+        assertThat(received.get(1).json("$.businessKey")).isEqualTo(received.get(0).json("$.businessKey"));
+        assertThat(attempts(taskId)).extracting(a -> a.get("outcome")).containsExactly("UNKNOWN", "ACKNOWLEDGED");
     }
 
     // 5 ----------------------------------------------------------------------------------------------------

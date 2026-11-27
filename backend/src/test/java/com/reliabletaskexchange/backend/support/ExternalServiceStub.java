@@ -14,6 +14,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 /**
@@ -30,8 +32,33 @@ public final class ExternalServiceStub implements AutoCloseable {
         }
     }
 
+    /** Режим тела ответа. */
+    public enum BodyMode {
+        /** Обычное тело фиксированной длины. */
+        NORMAL,
+        /** Заголовки и начало тела отправлены сразу, тело не завершается (поток по байту), пока клиент не закроет. */
+        STALL,
+        /** Chunked-тело, которое пишется без конца, пока клиент не закроет соединение. */
+        ENDLESS
+    }
+
     /** Ответ сценария. {@code dropConnection} — прочитать запрос и закрыть соединение без ответа. */
-    public record Behavior(int status, Function<Received, String> body, boolean dropConnection, long delayMillis) {
+    public record Behavior(int status, Function<Received, String> body, boolean dropConnection, long delayMillis,
+            BodyMode mode) {
+
+        public Behavior(int status, Function<Received, String> body, boolean dropConnection, long delayMillis) {
+            this(status, body, dropConnection, delayMillis, BodyMode.NORMAL);
+        }
+
+        /** {@code status} и заголовки немедленно, начало тела, затем тело не завершается. */
+        public static Behavior stallBodyAfterHeaders(int status) {
+            return new Behavior(status, r -> "{\"accepted\": true, ", false, 0, BodyMode.STALL);
+        }
+
+        /** {@code 202} и бесконечное chunked-тело. */
+        public static Behavior endlessBody() {
+            return new Behavior(202, r -> "", false, 0, BodyMode.ENDLESS);
+        }
 
         public static Behavior accept() {
             return new Behavior(202, r -> "{\"accepted\": true, \"businessKey\": \"" + r.json("$.businessKey")
@@ -55,7 +82,7 @@ public final class ExternalServiceStub implements AutoCloseable {
         }
 
         public Behavior delayed(long millis) {
-            return new Behavior(status, body, dropConnection, millis);
+            return new Behavior(status, body, dropConnection, millis, mode);
         }
     }
 
@@ -63,6 +90,10 @@ public final class ExternalServiceStub implements AutoCloseable {
     private final List<Received> received = new CopyOnWriteArrayList<>();
     private final ConcurrentLinkedQueue<Behavior> script = new ConcurrentLinkedQueue<>();
     private volatile Behavior fallback = Behavior.accept();
+    private final AtomicInteger activeExchanges = new AtomicInteger();
+    private final AtomicLong lastStreamedBytes = new AtomicLong();
+    /** Максимальная длительность режимов STALL/ENDLESS, если клиент так и не закрыл соединение. */
+    static final long STREAM_LIMIT_MILLIS = 10_000;
 
     public ExternalServiceStub() {
         try {
@@ -97,7 +128,26 @@ public final class ExternalServiceStub implements AutoCloseable {
         return new ArrayList<>(received);
     }
 
+    /** Число обработчиков, которые ещё держат запрос (ответ не завершён). */
+    public int activeExchanges() {
+        return activeExchanges.get();
+    }
+
+    /** Сколько байт тела записал последний обмен в режиме STALL/ENDLESS до закрытия соединения клиентом. */
+    public long lastStreamedBytes() {
+        return lastStreamedBytes.get();
+    }
+
     private void handle(HttpExchange exchange) throws IOException {
+        activeExchanges.incrementAndGet();
+        try {
+            doHandle(exchange);
+        } finally {
+            activeExchanges.decrementAndGet();
+        }
+    }
+
+    private void doHandle(HttpExchange exchange) throws IOException {
         String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
         Received request = new Received(exchange.getRequestMethod(), exchange.getRequestURI().getPath(),
                 Map.copyOf(exchange.getRequestHeaders()), body);
@@ -118,6 +168,10 @@ public final class ExternalServiceStub implements AutoCloseable {
             exchange.close();
             return;
         }
+        if (behavior.mode() != BodyMode.NORMAL) {
+            stream(exchange, behavior, request);
+            return;
+        }
         byte[] out = behavior.body().apply(request).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add("Content-Type", "application/json");
         if (out.length == 0) {
@@ -129,6 +183,43 @@ public final class ExternalServiceStub implements AutoCloseable {
             }
         }
         exchange.close();
+    }
+
+    /**
+     * Заголовки уходят сразу (chunked), затем тело пишется частями, пока запись не упадёт — это значит, что
+     * клиент закрыл соединение. Для STALL пишется по одному пробелу каждые 20 мс (тело «начато, но не
+     * завершено»), для ENDLESS — блоки по 64 КиБ. Ограничено {@link #STREAM_LIMIT_MILLIS}.
+     */
+    private void stream(HttpExchange exchange, Behavior behavior, Received request) {
+        long written = 0;
+        long deadline = System.nanoTime() + STREAM_LIMIT_MILLIS * 1_000_000;
+        try {
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(behavior.status(), 0);
+            OutputStream os = exchange.getResponseBody();
+            byte[] prefix = behavior.body().apply(request).getBytes(StandardCharsets.UTF_8);
+            os.write(prefix);
+            os.flush();
+            written += prefix.length;
+            byte[] block = behavior.mode() == BodyMode.ENDLESS ? new byte[64 * 1024] : new byte[] {' '};
+            java.util.Arrays.fill(block, (byte) ' ');
+            while (System.nanoTime() < deadline) {
+                os.write(block);
+                os.flush();
+                written += block.length;
+                if (behavior.mode() == BodyMode.STALL) {
+                    Thread.sleep(20);
+                }
+            }
+            os.close();
+        } catch (IOException ex) {
+            // Клиент закрыл соединение — ожидаемое завершение режима.
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } finally {
+            lastStreamedBytes.set(written);
+            exchange.close();
+        }
     }
 
     @Override

@@ -237,9 +237,9 @@ HTTP-статус и машинный код ошибки — без lease token
 | `RTE_DELIVERY_WORKER_ID` | имя хоста + суффикс | владелец lease в БД и попытках |
 | `RTE_DELIVERY_POLL_INTERVAL` | `1s` | пауза между тиками |
 | `RTE_DELIVERY_BATCH_SIZE` | `10` | максимум записей за тик (1..1000) |
-| `RTE_DELIVERY_LEASE_DURATION` | `30s` | срок lease; должен превышать connect + request timeout |
+| `RTE_DELIVERY_LEASE_DURATION` | `30s` | срок lease; должен превышать connect + request timeout + 2 с |
 | `RTE_DELIVERY_CONNECT_TIMEOUT` | `2s` | таймаут соединения |
-| `RTE_DELIVERY_REQUEST_TIMEOUT` | `10s` | таймаут ответа |
+| `RTE_DELIVERY_REQUEST_TIMEOUT` | `10s` | таймаут ответа; весь обмен вместе с телом ограничен connect + request |
 | `RTE_DELIVERY_BACKOFF_BASE` | `1s` | первая задержка повтора |
 | `RTE_DELIVERY_BACKOFF_CAP` | `5m` | максимальная задержка |
 | `RTE_DELIVERY_BACKOFF_JITTER_RATIO` | `0.5` | доля случайного уменьшения задержки (0..1) |

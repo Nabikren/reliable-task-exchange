@@ -162,7 +162,9 @@ stateDiagram-v2
    limit 1 for update skip locked`; outbox → `IN_PROGRESS` с новым `lease_token`, `locked_by`,
    `locked_until = now + lease`; новая попытка (новый `attempt_id`, номер `attempt_count + 1`,
    `MANUAL`, если был запрошен ручной повтор); аудит `DELIVERY_ATTEMPT_STARTED`. Commit.
-3. **HTTP-вызов вне транзакции** (таймауты connect + request меньше lease — проверяется при старте).
+3. **HTTP-вызов вне транзакции.** Весь обмен, включая чтение тела ответа, ограничен deadline
+   `connect + request`; по его истечении exchange отменяется. Lease должна превышать deadline + 2 с —
+   проверяется при старте.
 4. **Завершение** (транзакция): `update task_outbox … where outbox_id = ? and lease_token = ? and status =
    'IN_PROGRESS'` — 0 строк означает устаревшую lease, транзакция откатывается без изменений; иначе попытка
    получает итог, задание — статус, пишется аудит.
