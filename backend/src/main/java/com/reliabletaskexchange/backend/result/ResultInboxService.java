@@ -1,6 +1,7 @@
 package com.reliabletaskexchange.backend.result;
 
 import com.reliabletaskexchange.backend.delivery.DeliveryRepository;
+import com.reliabletaskexchange.backend.incident.IncidentLifecycle;
 import com.reliabletaskexchange.backend.result.ResultInboxRepository.MessageRow;
 import com.reliabletaskexchange.backend.result.ResultInboxRepository.RawReceipt;
 import com.reliabletaskexchange.backend.result.ResultInboxRepository.StateRow;
@@ -46,17 +47,23 @@ public class ResultInboxService {
 
     private final ResultInboxRepository repository;
     private final DeliveryRepository audit;
+    private final IncidentLifecycle incidents;
     private final Clock clock;
+    private final ResultArrivalProbe probe;
 
-    public ResultInboxService(ResultInboxRepository repository, DeliveryRepository audit, Clock clock) {
+    public ResultInboxService(ResultInboxRepository repository, DeliveryRepository audit, IncidentLifecycle incidents,
+            Clock clock, ResultArrivalProbe probe) {
         this.repository = repository;
         this.audit = audit;
+        this.incidents = incidents;
         this.clock = clock;
+        this.probe = probe;
     }
 
     @Transactional
     public Ingested ingest(RawReceipt raw, IncomingResult.Parsed parsed) {
         long arrivalSeq = repository.nextArrivalSeq();
+        probe.afterArrivalSeq(arrivalSeq);
         Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
         if (parsed.valid() == null) {
             repository.insertReceipt(arrivalSeq, now, raw, parsed.rejection(), parsed.field(), null, null);
@@ -119,6 +126,8 @@ public class ResultInboxService {
                     "messageId", valid.messageId().toString(),
                     "arrivalSeq", arrivalSeq,
                     "confirmedAt", now.toString()), now);
+            // Подтверждённое исполнение завершает открытый операционный инцидент (C05R1).
+            incidents.onExecutionConfirmed(taskId, valid.messageId(), arrivalSeq, now);
         }
         log.info("Result accepted taskId={} businessKey={} messageId={} arrivalSeq={} resultStatus={} becameCurrent={}"
                         + " confirmedNow={}", taskId, valid.businessKey(), valid.messageId(), arrivalSeq,
@@ -132,15 +141,29 @@ public class ResultInboxService {
         ResultOutcome outcome = duplicate ? ResultOutcome.DUPLICATE : ResultOutcome.MESSAGE_ID_CONFLICT;
         UUID receiptTask = duplicate ? existing.taskId() : incomingTaskId;
         repository.insertReceipt(arrivalSeq, now, raw, outcome, duplicate ? null : "messageId", valid, receiptTask);
+        // Точный дубль — новое валидное вхождение того же логического сообщения: участвует в порядке получения
+        // (может стать текущим), но не создаёт ни сообщения, ни повторного подтверждения. Конфликт текущим не
+        // становится.
+        boolean becameCurrent = false;
+        if (duplicate) {
+            StateRow state = repository.findState(existing.taskId())
+                    .orElseThrow(() -> new IllegalStateException("Result projection missing for accepted message"));
+            becameCurrent = arrivalSeq > state.currentArrivalSeq();
+            if (becameCurrent && !repository.updateState(state, valid, arrivalSeq, true, false, now)) {
+                throw new IllegalStateException("Result projection changed concurrently");
+            }
+        }
         UUID auditTask = incomingTaskId != null ? incomingTaskId : existing.taskId();
         audit.insertAudit(auditTask, duplicate ? AuditEventType.RESULT_DUPLICATE_RECEIVED
                 : AuditEventType.RESULT_CONFLICT_RECEIVED, null, SYSTEM, details(
                 "messageId", valid.messageId().toString(),
                 "arrivalSeq", arrivalSeq,
-                "firstArrivalSeq", existing.firstArrivalSeq()), now);
-        log.info("Result receipt repeated messageId arrivalSeq={} outcome={} taskId={} messageId={} firstArrivalSeq={}",
-                arrivalSeq, outcome, auditTask, valid.messageId(), existing.firstArrivalSeq());
-        return new Ingested(arrivalSeq, outcome, duplicate ? null : "messageId", valid.messageId(), false, false);
+                "createdByArrivalSeq", existing.createdByArrivalSeq(),
+                "becameCurrent", duplicate ? becameCurrent : null), now);
+        log.info("Result receipt repeated messageId arrivalSeq={} outcome={} taskId={} messageId={} becameCurrent={}",
+                arrivalSeq, outcome, auditTask, valid.messageId(), becameCurrent);
+        return new Ingested(arrivalSeq, outcome, duplicate ? null : "messageId", valid.messageId(), becameCurrent,
+                false);
     }
 
     private static Map<String, Object> details(Object... keyValues) {

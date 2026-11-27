@@ -353,12 +353,14 @@ curl -s -u operator:operator-demo -X POST $B/api/operator/tasks/<taskId>/reconci
 | `COMPLETED` | получен валидный внешний `COMPLETED` — единственное основание для отчёта выполненных |
 | `CLOSED_WITHOUT_RESULT` | оператор закрыл инцидент без внешнего результата; исполнение **не** подтверждено |
 
+- Точный дубль результата с наибольшим порядком получения становится текущим вхождением, но не повторяет
+  бизнес-факт; подтверждённый `COMPLETED` закрывает открытый инцидент (`AUTO_CLOSED`/`EXECUTION_CONFIRMED`).
 - Закрытие без результата: только `OPERATOR`, причина 1..500 символов, идемпотентность по `Idempotency-Key`,
   автор/время/причина/состояния/ссылка на ключ — в аудите. Задание исчезает из очереди, но не попадает в отчёт;
   поздний настоящий `COMPLETED` затем подтверждает исполнение. Ручной повтор C03 остаётся доступным; новая
   проблема после закрытия открывает инцидент нового поколения.
 - Сверка читает `GET /api/diagnostics/operations/{businessKey}` эмулятора (таймауты и предел тела —
-  `RTE_RECONCILIATION_*`), сравнивает идентичность, `attemptId`, внешний `executionCount`, подтверждение и
+  `RTE_RECONCILIATION_*`; локальный снимок — одна транзакция `REPEATABLE READ`), сравнивает идентичность, `attemptId`, внешний `executionCount`, подтверждение и
   состояние отправки результата и сохраняет неизменяемый снимок со статусом `MATCHED`/`DISCREPANCIES_FOUND`/
   `EXTERNAL_UNAVAILABLE`. Коды расхождений: `EXTERNAL_OPERATION_MISSING`, `BUSINESS_KEY_MISMATCH`,
   `TASK_ID_MISMATCH`, `ACKNOWLEDGED_ATTEMPT_MISSING_EXTERNALLY`, `EXTERNAL_ATTEMPT_UNKNOWN_TO_BACKEND`,
@@ -460,6 +462,7 @@ diagnostics эмулятора — локальный HTTP-сервер:
 | `ResolutionIT` | закрытие без результата: очередь, отчёт, бизнес-статус, аудит, поздний `COMPLETED`; идемпотентность и переиспользование ключа (в том числе с ручным повтором); валидация и роли; 10 одновременных кликов; гонка с настоящим `COMPLETED`; переоткрытие новым поколением; отчёт — только свои подтверждённые, стабильная пагинация |
 | `ReconciliationIT` | `MATCHED`, расхождения со стабильными кодами, несовпадение идентичности, 404, таймаут в пределах deadline, неразбираемый/слишком большой ответ, `500`; снимки неизменны, состояние не меняется; только оператор |
 | `ResultSchemaUpgradeIT`, `BackendMigrationIT` | `V4` поверх реальной `V1..V3` с данными (запаркованная доставка → открытый инцидент), свежая `V1..V4`, `flyway validate`, новые ограничения |
+| `ResultInvariantsIT` | C05R1: дубль с наибольшим `arrival_seq` становится текущим без повторного факта; обратный commit одного `messageId` не откатывает текущее и не искажает «самое раннее получение»; `COMPLETED` закрывает открытый инцидент один раз; закрытие и результат в обоих порядках; запаркованная доставка после подтверждения не открывает инцидент; согласованный снимок сверки под конкурентным изменением; невозможные счётчики diagnostics |
 | `ResultRestartIT` | inbox, подтверждение, закрытие оператором и снимок сверки переживают перезапуск; повтор после рестарта — дубль |
 
 Сквозной сценарий «настоящий backend C03 + настоящий эмулятор» (нормальная доставка и потеря ответа после
@@ -485,7 +488,7 @@ npm run dev                  # Vite dev server :5173, проксирует /back
   `flyway_schema_history`.
 - backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`,
   `V2__tasks_idempotency_audit_outbox.sql`, `V3__delivery_worker_attempts.sql`,
-  `V4__result_inbox_incidents_reconciliation.sql`).
+  `V4__result_inbox_incidents_reconciliation.sql`, `V5__result_arrival_semantics.sql`).
 - emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`,
   `V2__external_operations_faults_results.sql`, `V3__result_dispatch_parked.sql`).
 - Новые изменения — только новыми файлами `V<N>__<описание>.sql`; применённые миграции не редактируются.

@@ -272,7 +272,7 @@ function Check-HealthAll {
 }
 
 function Check-Data([string] $Phase) {
-    Expect-Eq "[$Phase] backend flyway V1..V4" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true,4:true'
+    Expect-Eq "[$Phase] backend flyway V1..V5" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true,4:true,5:true'
     Expect-Eq "[$Phase] emulator flyway V1..V3" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true'
     Expect-Eq "[$Phase] backend seed" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(username||'/'||role, ',' order by id) from demo_user") 'initiator/INITIATOR,operator/OPERATOR'
     Expect-Eq "[$Phase] emulator seed" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from emulator_setting where setting_key = 'instance.label'") '1'
@@ -352,6 +352,7 @@ function Run-Stack {
     $null = Wait-For 'DUPLICATE: два receipt (ACCEPTED, DUPLICATE)' { (BSql "select string_agg(outcome, ',' order by arrival_seq) from task_result_receipt where task_id = '$dupId'") -eq 'ACCEPTED,DUPLICATE' } 60
     Expect-Eq 'DUPLICATE: сообщений/подтверждений/исполнений' ("$(BSql "select (select count(*) from task_result_message where task_id = '$dupId')||'/'||(select count(*) from task_audit_event where task_id = '$dupId' and event_type = 'EXECUTION_CONFIRMED')")/$((Emulator-Count $dupId).executionCount)") '1/1/1'
     Expect-Eq 'DUPLICATE: бизнес-исход' (Business-Status $b $dupId) 'COMPLETED'
+    Expect-Eq 'DUPLICATE: дубль с наибольшим arrival_seq — текущее вхождение (C05R1)' (BSql "select (r.current_arrival_seq = (select max(arrival_seq) from task_result_receipt x where x.task_id = r.task_id))::text||'/'||(r.confirmed_arrival_seq < r.current_arrival_seq)::text from task_result_state r where r.task_id = '$dupId'") 'true/true'
 
     Step '5f. OLD_AFTER_NEW: позднее STARTED — текущее по arrival order, подтверждение не откатилось'
     Set-Plan $e '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"OLD_AFTER_NEW","resultRemaining":1,"resultDelayMs":0}'

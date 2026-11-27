@@ -163,13 +163,18 @@ class ResolutionIT extends AbstractResultIT {
                 start.countDown();
                 int r = resolution.get(30, TimeUnit.SECONDS);
                 assertThat(callback.get(30, TimeUnit.SECONDS)).isEqualTo(202);
-                // Либо закрыто до результата (200), либо результат успел раньше (409) — факт всегда подтверждён.
+                // Либо закрыто до результата (200), либо результат успел раньше (409) — факт всегда подтверждён,
+                // и OPEN при подтверждённом исполнении не остаётся (C05R1).
                 assertThat(r).isIn(200, 409);
                 assertThat(count("select count(*) from task_result_state where task_id = ? and confirmed_at is not null",
                         taskId)).isEqualTo(1);
                 String incident = jdbc.queryForObject("select state from task_incident where task_id = ?", String.class,
                         taskId);
-                assertThat(incident).isEqualTo(r == 200 ? "RESOLVED_WITHOUT_RESULT" : "OPEN");
+                assertThat(incident).isEqualTo(r == 200 ? "RESOLVED_WITHOUT_RESULT" : "AUTO_CLOSED");
+                if (r != 200) {
+                    assertThat(jdbc.queryForObject("select close_code from task_incident where task_id = ?",
+                            String.class, taskId)).isEqualTo("EXECUTION_CONFIRMED");
+                }
             } finally {
                 pool.shutdownNow();
             }

@@ -184,8 +184,8 @@ check_health_all() {
 }
 
 check_data() { # check_data <phase>
-  expect_eq "[$1] backend flyway V1..V4" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
-    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true,4:true"
+  expect_eq "[$1] backend flyway V1..V5" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
+    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true,4:true,5:true"
   expect_eq "[$1] emulator flyway V1..V3" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
     "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
   expect_eq "[$1] backend seed" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
@@ -282,6 +282,7 @@ run_stack() {
   wait_for "DUPLICATE: два receipt (ACCEPTED, DUPLICATE)" 60 bsql_is "select string_agg(outcome, ',' order by arrival_seq) from task_result_receipt where task_id = '$dup_id'" "ACCEPTED,DUPLICATE"
   expect_eq "DUPLICATE: сообщений/подтверждений/исполнений" "$(bsql "select (select count(*) from task_result_message where task_id = '$dup_id')||'/'||(select count(*) from task_audit_event where task_id = '$dup_id' and event_type = 'EXECUTION_CONFIRMED')")/$(emu_count "$dup_id" | json_field executionCount)" "1/1/1"
   expect_eq "DUPLICATE: бизнес-исход" "$(biz_status "$b" "$dup_id")" "COMPLETED"
+  expect_eq "DUPLICATE: дубль с наибольшим arrival_seq — текущее вхождение (C05R1)" "$(bsql "select (r.current_arrival_seq = (select max(arrival_seq) from task_result_receipt x where x.task_id = r.task_id))::text||'/'||(r.confirmed_arrival_seq < r.current_arrival_seq)::text from task_result_state r where r.task_id = '$dup_id'")" "true/true"
 
   step "5f. OLD_AFTER_NEW: позднее STARTED — текущее по arrival order, подтверждение не откатилось"
   set_plan "$e" '{"deliveryMode":"NORMAL","deliveryRemaining":0,"resultMode":"OLD_AFTER_NEW","resultRemaining":1,"resultDelayMs":0}'

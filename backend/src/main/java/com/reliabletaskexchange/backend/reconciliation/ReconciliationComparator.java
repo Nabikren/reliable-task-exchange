@@ -116,6 +116,13 @@ public final class ReconciliationComparator {
             }
             attemptIds.add(id);
         }
+        // Семантически невозможные значения: отрицательные счётчики или attemptCount, не совпадающий с массивом
+        // попыток (diagnostics отдаёт не более 1000 попыток).
+        if (exec.intValue() < 0 || attemptCount.intValue() < 0
+                || (attemptCount.intValue() <= 1000 ? attemptIds.size() != attemptCount.intValue()
+                        : attemptIds.size() != 1000)) {
+            throw new InvalidResponse("counts are inconsistent");
+        }
         List<String> dispatchStates = new ArrayList<>();
         List<String> dispatchErrors = new ArrayList<>();
         JsonNode dispatches = root.get("dispatches");

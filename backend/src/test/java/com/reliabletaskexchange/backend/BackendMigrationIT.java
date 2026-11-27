@@ -33,11 +33,12 @@ class BackendMigrationIT {
     void flywayAppliedAllMigrationsSuccessfully() {
         List<Map<String, Object>> history = jdbc.queryForList(
                 "select version, success from flyway_schema_history where version is not null order by installed_rank");
-        assertThat(history).hasSize(4);
+        assertThat(history).hasSize(5);
         assertThat(history.get(0)).containsEntry("version", "1").containsEntry("success", true);
         assertThat(history.get(1)).containsEntry("version", "2").containsEntry("success", true);
         assertThat(history.get(2)).containsEntry("version", "3").containsEntry("success", true);
         assertThat(history.get(3)).containsEntry("version", "4").containsEntry("success", true);
+        assertThat(history.get(4)).containsEntry("version", "5").containsEntry("success", true);
     }
 
     @Test

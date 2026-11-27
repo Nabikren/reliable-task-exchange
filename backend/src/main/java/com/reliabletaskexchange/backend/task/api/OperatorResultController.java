@@ -83,7 +83,9 @@ public class OperatorResultController {
         ConfirmedCompletionView confirmed = state.map(s -> new ConfirmedCompletionView(s.confirmedMessageId() != null,
                 s.confirmedMessageId(), s.confirmedArrivalSeq(), s.confirmedAt()))
                 .orElse(new ConfirmedCompletionView(false, null, null, null));
-        List<MessageView> messages = results.listMessages(taskId).stream().map(MessageView::of).toList();
+        var earliest = results.earliestArrivals(taskId);
+        List<MessageView> messages = results.listMessages(taskId).stream().map(m -> MessageView.of(m, earliest))
+                .toList();
         CurrentResultView current = state.flatMap(s -> results.listMessages(taskId).stream()
                         .filter(m -> m.messageId().equals(s.currentMessageId())).findFirst()
                         .map(m -> new CurrentResultView(m.messageId(), m.resultStatus(), m.externalCreatedAt(),

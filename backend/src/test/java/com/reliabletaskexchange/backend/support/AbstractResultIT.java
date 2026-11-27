@@ -6,6 +6,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 
 import com.reliabletaskexchange.backend.delivery.DeliveryRandom;
 import com.reliabletaskexchange.backend.delivery.DeliveryWorker;
+import com.reliabletaskexchange.backend.reconciliation.LocalSnapshotProbe;
+import com.reliabletaskexchange.backend.result.ResultArrivalProbe;
 import com.reliabletaskexchange.backend.security.CurrentUserResolver.AuthenticatedUser;
 import com.reliabletaskexchange.backend.support.ExternalServiceStub.Behavior;
 import com.reliabletaskexchange.backend.task.TaskInput;
@@ -20,6 +22,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -75,7 +78,25 @@ public abstract class AbstractResultIT {
         DeliveryRandom c05NoJitter() {
             return () -> 0.0;
         }
+
+        @Bean
+        @Primary
+        ResultArrivalProbe c05ArrivalProbe() {
+            return seq -> ARRIVAL_PROBE.get().afterArrivalSeq(seq);
+        }
+
+        @Bean
+        @Primary
+        LocalSnapshotProbe c05SnapshotProbe() {
+            return taskId -> SNAPSHOT_PROBE.get().afterFirstRead(taskId);
+        }
     }
+
+    /** Барьеры для детерминированных гонок (по умолчанию no-op; тесты возвращают их в исходное состояние). */
+    protected static final AtomicReference<ResultArrivalProbe> ARRIVAL_PROBE =
+            new AtomicReference<>(ResultArrivalProbe.NONE);
+    protected static final AtomicReference<LocalSnapshotProbe> SNAPSHOT_PROBE =
+            new AtomicReference<>(LocalSnapshotProbe.NONE);
 
     @DynamicPropertySource
     static void stubs(DynamicPropertyRegistry registry) {
@@ -111,6 +132,8 @@ public abstract class AbstractResultIT {
     void baseIsolate() {
         EXTERNAL.reset();
         DIAGNOSTICS.reset();
+        ARRIVAL_PROBE.set(ResultArrivalProbe.NONE);
+        SNAPSHOT_PROBE.set(LocalSnapshotProbe.NONE);
         CLOCK.advance(Duration.ofDays(1));
         // Записи предыдущих тестов не должны попадать в тик worker этого теста.
         jdbc.update("update task_delivery_attempt set outcome = 'ABANDONED_UNKNOWN', finished_at = started_at"

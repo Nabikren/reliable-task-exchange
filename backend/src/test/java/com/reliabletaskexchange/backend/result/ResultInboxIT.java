@@ -68,7 +68,7 @@ class ResultInboxIT extends AbstractResultIT {
                 .containsEntry("message_id", null).containsEntry("task_id", null);
         assertThat((byte[]) receipt.get("raw_payload")).isEqualTo(body);
         assertThat(receipt.get("body_sha256")).isEqualTo(IncomingResult.sha256Hex(body));
-        assertThat(count("select count(*) from task_result_message where first_arrival_seq = ?", seq)).isZero();
+        assertThat(count("select count(*) from task_result_message where created_by_arrival_seq = ?", seq)).isZero();
     }
 
     @Test
@@ -217,9 +217,9 @@ class ResultInboxIT extends AbstractResultIT {
             Map<String, Object> state = jdbc.queryForMap("select * from task_result_state where task_id = ?", taskId);
             assertThat(state.get("current_message_id")).isEqualTo(late);
             assertThat(state.get("confirmed_message_id")).isEqualTo(early);
-            assertThat(jdbc.queryForObject("select first_arrival_seq from task_result_message where message_id = ?",
+            assertThat(jdbc.queryForObject("select created_by_arrival_seq from task_result_message where message_id = ?",
                     Long.class, early)).isEqualTo(earlySeq);
-            assertThat(jdbc.queryForObject("select first_arrival_seq from task_result_message where message_id = ?",
+            assertThat(jdbc.queryForObject("select created_by_arrival_seq from task_result_message where message_id = ?",
                     Long.class, late)).isGreaterThan(earlySeq);
         } finally {
             pool.shutdownNow();
@@ -254,7 +254,7 @@ class ResultInboxIT extends AbstractResultIT {
 
         assertThat(statuses).containsOnly(202);
         Map<String, Object> state = jdbc.queryForMap("select * from task_result_state where task_id = ?", taskId);
-        long maxSeq = jdbc.queryForObject("select max(first_arrival_seq) from task_result_message where task_id = ?",
+        long maxSeq = jdbc.queryForObject("select max(created_by_arrival_seq) from task_result_message where task_id = ?",
                 Long.class, taskId);
         assertThat(state.get("current_arrival_seq")).isEqualTo(maxSeq);
         assertThat(state.get("confirmed_message_id")).isEqualTo(ids.get(5));

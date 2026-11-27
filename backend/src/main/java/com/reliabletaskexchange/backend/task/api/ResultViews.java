@@ -41,12 +41,18 @@ public final class ResultViews {
         }
     }
 
+    /**
+     * Логическое сообщение: {@code earliestArrivalSeq} — самое раннее получение (наименьший arrival_seq валидных
+     * вхождений), {@code createdByArrivalSeq} — receipt, создавший строку сообщения (при обратном порядке commit
+     * может быть больше).
+     */
     public record MessageView(UUID messageId, String resultStatus, Instant externalCreatedAt, String details,
-            long firstArrivalSeq, Instant acceptedAt) {
+            long earliestArrivalSeq, long createdByArrivalSeq, Instant acceptedAt) {
 
-        static MessageView of(MessageRow m) {
+        static MessageView of(MessageRow m, java.util.Map<UUID, Long> earliest) {
             return new MessageView(m.messageId(), m.resultStatus(), m.externalCreatedAt(), m.details(),
-                    m.firstArrivalSeq(), m.acceptedAt());
+                    earliest.getOrDefault(m.messageId(), m.createdByArrivalSeq()), m.createdByArrivalSeq(),
+                    m.acceptedAt());
         }
     }
 

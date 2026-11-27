@@ -24,12 +24,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Сверка одного задания backend с внешним сервисом через его HTTP diagnostics API. Порядок: короткая read-only
  * транзакция локального снимка → HTTP вне транзакции (ограниченный deadline и размер тела) → сравнение →
  * короткая транзакция сохранения неизменяемого снимка и события аудита.
+ *
+ * <p>Локальный снимок читается в одной read-only транзакции {@code REPEATABLE READ}: в PostgreSQL все её SELECT
+ * (задание, outbox, попытки, результат, инцидент) видят один MVCC-снимок, взятый первым запросом, поэтому
+ * конкурентные worker/результат/оператор не дают смеси «до» и «после» (C05R1). Две системы общей распределённой
+ * транзакции не имеют: внешний снимок берётся позже, отдельным HTTP-запросом.
  *
  * <p>Сверка <strong>ничего не исправляет</strong>: состояние задания, доставки, результата и инцидента не
  * меняется. Недоступность, 404 и некорректный ответ дают явный исход, а не 500 и не «совпадает».
@@ -48,10 +54,11 @@ public class ReconciliationService {
     private final TransactionTemplate readOnly;
     private final TransactionTemplate write;
     private final Clock clock;
+    private final LocalSnapshotProbe probe;
 
     public ReconciliationService(TaskRepository tasks, DeliveryRepository delivery, ResultInboxRepository results,
             IncidentRepository incidents, ReconciliationRepository runs, EmulatorDiagnosticsClient client,
-            TransactionTemplate transactionTemplate, Clock clock) {
+            TransactionTemplate transactionTemplate, Clock clock, LocalSnapshotProbe probe) {
         this.tasks = tasks;
         this.delivery = delivery;
         this.results = results;
@@ -60,6 +67,8 @@ public class ReconciliationService {
         this.client = client;
         this.readOnly = new TransactionTemplate(transactionTemplate.getTransactionManager());
         this.readOnly.setReadOnly(true);
+        this.readOnly.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        this.probe = probe;
         this.write = new TransactionTemplate(transactionTemplate.getTransactionManager());
         this.clock = clock;
     }
@@ -131,6 +140,7 @@ public class ReconciliationService {
     private LocalSnapshot snapshot(UUID taskId) {
         TaskRow task = tasks.findTask(taskId).orElseThrow(
                 () -> new ApiException(HttpStatus.NOT_FOUND, ErrorCode.TASK_NOT_FOUND, "Task not found"));
+        probe.afterFirstRead(taskId);
         String deliveryStatus = tasks.findOutbox(taskId).map(o -> o.status().name()).orElse(null);
         List<Map<String, Object>> attempts = delivery.listAttempts(taskId).stream().map(a -> {
             Map<String, Object> m = new LinkedHashMap<>();

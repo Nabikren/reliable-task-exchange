@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -25,7 +26,7 @@ public class ResultInboxRepository {
     }
 
     public record MessageRow(UUID messageId, UUID taskId, UUID businessKey, String fingerprint, String resultStatus,
-            Instant externalCreatedAt, String details, long firstArrivalSeq, Instant acceptedAt) {
+            Instant externalCreatedAt, String details, long createdByArrivalSeq, Instant acceptedAt) {
     }
 
     public record StateRow(UUID taskId, UUID currentMessageId, long currentArrivalSeq, String currentResultStatus,
@@ -113,7 +114,7 @@ public class ResultInboxRepository {
     public Optional<MessageRow> findMessage(UUID messageId) {
         return jdbc.sql("""
                 select message_id, task_id, business_key, fingerprint, result_status, external_created_at, details,
-                       first_arrival_seq, accepted_at
+                       created_by_arrival_seq, accepted_at
                 from task_result_message where message_id = :id
                 """)
                 .param("id", messageId)
@@ -125,7 +126,7 @@ public class ResultInboxRepository {
         jdbc.sql("""
                 insert into task_result_message
                     (message_id, task_id, business_key, fingerprint, result_status, external_created_at, details,
-                     first_arrival_seq, accepted_at)
+                     created_by_arrival_seq, accepted_at)
                 values (:id, :taskId, :bk, :fp, :status, :createdAt, :details, :seq, :now)
                 """)
                 .param("id", valid.messageId())
@@ -229,11 +230,27 @@ public class ResultInboxRepository {
         return listReceiptsForTask(taskId, 1).stream().findFirst();
     }
 
+    /**
+     * Самое раннее получение логического сообщения: наименьший arrival_seq среди его валидных вхождений
+     * (ACCEPTED/DUPLICATE). Не зависит от того, какая транзакция создала строку сообщения.
+     */
+    public Map<UUID, Long> earliestArrivals(UUID taskId) {
+        Map<UUID, Long> out = new java.util.HashMap<>();
+        jdbc.sql("""
+                select message_id, min(arrival_seq) as earliest from task_result_receipt
+                where task_id = :id and outcome in ('ACCEPTED', 'DUPLICATE') group by message_id
+                """)
+                .param("id", taskId)
+                .query((rs, n) -> out.put(rs.getObject("message_id", UUID.class), rs.getLong("earliest")))
+                .list();
+        return out;
+    }
+
     public List<MessageRow> listMessages(UUID taskId) {
         return jdbc.sql("""
                 select message_id, task_id, business_key, fingerprint, result_status, external_created_at, details,
-                       first_arrival_seq, accepted_at
-                from task_result_message where task_id = :id order by first_arrival_seq limit 1000
+                       created_by_arrival_seq, accepted_at
+                from task_result_message where task_id = :id order by created_by_arrival_seq limit 1000
                 """)
                 .param("id", taskId)
                 .query(ResultInboxRepository::message)
@@ -243,7 +260,7 @@ public class ResultInboxRepository {
     private static MessageRow message(ResultSet rs, int n) throws SQLException {
         return new MessageRow(rs.getObject("message_id", UUID.class), rs.getObject("task_id", UUID.class),
                 rs.getObject("business_key", UUID.class), rs.getString("fingerprint"), rs.getString("result_status"),
-                instant(rs, "external_created_at"), rs.getString("details"), rs.getLong("first_arrival_seq"),
+                instant(rs, "external_created_at"), rs.getString("details"), rs.getLong("created_by_arrival_seq"),
                 instant(rs, "accepted_at"));
     }
 
