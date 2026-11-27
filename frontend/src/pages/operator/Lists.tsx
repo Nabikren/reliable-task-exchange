@@ -1,17 +1,15 @@
-import { useState } from 'react';
 import { useApi } from '../../auth/AuthContext';
 import {
   BusinessStatusBadge,
   CopyableId,
   DateTime,
   EmptyState,
-  ErrorState,
-  LoadingState,
+  PagedState,
   PageHeader,
   Pagination,
   RefreshButton,
 } from '../../components/ui';
-import { useAsync } from '../../hooks/useAsync';
+import { usePagedList } from '../../hooks/usePagedList';
 import {
   DELIVERY_STATUS_LABELS,
   INCIDENT_OPEN_REASON_LABELS,
@@ -27,19 +25,18 @@ const PAGE_SIZE = 20;
 /** Стартовый экран оператора: открытые инциденты, старые первыми. */
 export function IncidentQueue() {
   const api = useApi();
-  const [page, setPage] = useState(0);
-  const { state, reload, refreshing } = useAsync(
-    async (signal) => (await api.operator.incidents(page, PAGE_SIZE, signal)).data,
-    [api, page],
+  const list = usePagedList(
+    async (page, signal) => (await api.operator.incidents(page, PAGE_SIZE, signal)).data,
+    [api],
   );
+  const { state, reload, refreshing } = list;
   return (
     <section className="page" aria-labelledby="page-title">
       <PageHeader title="Очередь проблем">
         <RefreshButton onClick={reload} busy={refreshing} />
       </PageHeader>
       <p className="lead">Открытые инциденты доставки, самые старые сверху. Откройте задание, чтобы разобрать проблему.</p>
-      {state.status === 'loading' && <LoadingState />}
-      {state.status === 'error' && <ErrorState error={state.error} onRetry={reload} />}
+      <PagedState list={list} />
       {state.data && state.data.items.length === 0 && (
         <EmptyState>
           <p>Открытых проблем нет.</p>
@@ -71,7 +68,7 @@ export function IncidentQueue() {
               </li>
             ))}
           </ul>
-          <Pagination page={page} totalPages={state.data.totalPages} onPage={setPage} />
+          <Pagination list={list} />
         </>
       )}
     </section>
@@ -80,18 +77,17 @@ export function IncidentQueue() {
 
 export function AllTasks() {
   const api = useApi();
-  const [page, setPage] = useState(0);
-  const { state, reload, refreshing } = useAsync(
-    async (signal) => (await api.operator.tasks(page, PAGE_SIZE, signal)).data,
-    [api, page],
+  const list = usePagedList(
+    async (page, signal) => (await api.operator.tasks(page, PAGE_SIZE, signal)).data,
+    [api],
   );
+  const { state, reload, refreshing } = list;
   return (
     <section className="page" aria-labelledby="page-title">
       <PageHeader title="Все задания">
         <RefreshButton onClick={reload} busy={refreshing} />
       </PageHeader>
-      {state.status === 'loading' && <LoadingState />}
-      {state.status === 'error' && <ErrorState error={state.error} onRetry={reload} />}
+      <PagedState list={list} />
       {state.data && state.data.items.length === 0 && (
         <EmptyState>
           <p>Заданий пока нет.</p>
@@ -131,7 +127,7 @@ export function AllTasks() {
               ))}
             </tbody>
           </table>
-          <Pagination page={page} totalPages={state.data.totalPages} onPage={setPage} />
+          <Pagination list={list} />
         </>
       )}
     </section>
@@ -141,19 +137,18 @@ export function AllTasks() {
 /** Компактный журнал входящих callback результатов (без тела запроса). */
 export function Receipts() {
   const api = useApi();
-  const [page, setPage] = useState(0);
-  const { state, reload, refreshing } = useAsync(
-    async (signal) => (await api.operator.receipts(page, PAGE_SIZE, signal)).data,
-    [api, page],
+  const list = usePagedList(
+    async (page, signal) => (await api.operator.receipts(page, PAGE_SIZE, signal)).data,
+    [api],
   );
+  const { state, reload, refreshing } = list;
   return (
     <section className="page" aria-labelledby="page-title">
       <PageHeader title="Журнал результатов">
         <RefreshButton onClick={reload} busy={refreshing} />
       </PageHeader>
       <p className="lead">Каждый входящий вызов внешней системы с результатом, включая отклонённые. Тело запроса не показывается.</p>
-      {state.status === 'loading' && <LoadingState />}
-      {state.status === 'error' && <ErrorState error={state.error} onRetry={reload} />}
+      <PagedState list={list} />
       {state.data && state.data.items.length === 0 && (
         <EmptyState>
           <p>Вызовов с результатами ещё не было.</p>
@@ -198,7 +193,7 @@ export function Receipts() {
               ))}
             </tbody>
           </table>
-          <Pagination page={page} totalPages={state.data.totalPages} onPage={setPage} />
+          <Pagination list={list} />
         </>
       )}
     </section>

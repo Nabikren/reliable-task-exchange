@@ -1,4 +1,4 @@
-import { useCallback, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { CreateTaskResponse } from '../../api/types';
 import type { TaskPayload } from '../../api/endpoints';
 import { useApi } from '../../auth/AuthContext';
@@ -58,20 +58,39 @@ export function CreateTask() {
     void submit(normalized);
   };
 
+  const titleInput = useRef<HTMLInputElement>(null);
+  const focusTitleNext = useRef(false);
+  useEffect(() => {
+    if (phase === 'idle' && focusTitleNext.current) {
+      focusTitleNext.current = false;
+      titleInput.current?.focus();
+    }
+  }, [phase]);
+
   const startOver = () => {
+    focusTitleNext.current = true;
     discard();
     setTitle('');
     setDescription('');
     setLocalErrors({});
   };
 
+  // После успешного создания форма заменяется карточкой: фокус переводится на её заголовок, а не теряется в BODY.
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const succeeded = phase === 'succeeded' && state.result !== null;
+  useEffect(() => {
+    if (succeeded) resultHeading.current?.focus();
+  }, [succeeded]);
+
   if (phase === 'succeeded' && state.result) {
     const { task, replayed } = state.result;
     return (
       <section className="page" aria-labelledby="page-title">
         <PageHeader title="Новое задание" />
-        <div className="card card--success" role="status" aria-live="polite">
-          <h2>{replayed ? 'Задание уже было создано' : 'Задание создано'}</h2>
+        <div className="card card--success">
+          <h2 ref={resultHeading} tabIndex={-1} id="create-result-title">
+            {replayed ? 'Задание уже было создано' : 'Задание создано'}
+          </h2>
           {replayed && (
             <p className="muted">
               Сервер получил первую отправку раньше. Повтор с тем же ключом безопасен: второе задание не создано.
@@ -107,6 +126,7 @@ export function CreateTask() {
         <div className="field">
           <label htmlFor="task-title">Название</label>
           <input
+            ref={titleInput}
             id="task-title"
             value={title}
             maxLength={TITLE_MAX * 2}
@@ -182,7 +202,7 @@ export function CreateTask() {
 
         {phase !== 'unknown' && (
           <div className="actions">
-            <button type="submit" className="btn btn--primary" disabled={phase === 'sending'} aria-disabled={phase === 'sending'}>
+            <button type="submit" className="btn btn--primary" aria-disabled={phase === 'sending' || undefined}>
               {phase === 'sending' ? 'Отправка…' : 'Создать задание'}
             </button>
           </div>

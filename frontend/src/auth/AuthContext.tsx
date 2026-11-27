@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useMemo, useRef, useState, type
 import { ApiClient, ApiError, basicAuthorization } from '../api/client';
 import { backendApi, type BackendApi } from '../api/endpoints';
 import { ROLES, type Role } from '../api/types';
+import { replaceRoute } from '../routing/router';
 
 /**
  * Состояние входа. Логин, пароль и Basic-заголовок живут только в памяти этой вкладки React (state/ref):
@@ -32,6 +33,11 @@ interface AuthValue {
   api: BackendApi;
   login: (username: string, password: string) => Promise<Session>;
   logout: () => void;
+  /**
+   * Как закончился предыдущий сеанс этой вкладки: явный выход ('logout') или отказ сервера ('expired').
+   * После явного выхода следующий вход начинается со стартового раздела роли; после истечения — с того же адреса.
+   */
+  lastEnd: 'logout' | 'expired' | null;
   hasRole: (role: Role) => boolean;
 }
 
@@ -45,6 +51,7 @@ export function AuthProvider({ backendBaseUrl, children }: { backendBaseUrl: str
   const authorizationRef = useRef<string | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [lastEnd, setLastEnd] = useState<'logout' | 'expired' | null>(null);
 
   const api = useMemo(
     () =>
@@ -57,6 +64,7 @@ export function AuthProvider({ backendBaseUrl, children }: { backendBaseUrl: str
             if (authorizationRef.current !== used) return;
             authorizationRef.current = null;
             setSession(null);
+            setLastEnd('expired');
             setNotice(SESSION_EXPIRED_NOTICE);
           },
         }),
@@ -95,7 +103,10 @@ export function AuthProvider({ backendBaseUrl, children }: { backendBaseUrl: str
   const logout = useCallback(() => {
     authorizationRef.current = null;
     setSession(null);
+    setLastEnd('logout');
     setNotice(LOGGED_OUT_NOTICE);
+    // Маршрут прошлого пользователя не переживает выход: нейтральный адрес вместо текущей записи истории.
+    replaceRoute();
   }, []);
 
   const value = useMemo<AuthValue>(
@@ -105,9 +116,10 @@ export function AuthProvider({ backendBaseUrl, children }: { backendBaseUrl: str
       api,
       login,
       logout,
+      lastEnd,
       hasRole: (role) => session?.roles.includes(role) ?? false,
     }),
-    [session, notice, api, login, logout],
+    [session, notice, api, login, logout, lastEnd],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

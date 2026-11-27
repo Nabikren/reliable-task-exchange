@@ -152,7 +152,7 @@ test('4. CONTENT_REJECTED → инцидент → ручной повтор →
   await expect(op.locator('[data-trigger="MANUAL"]')).toContainText('Попытка 2');
   await expect(op.locator('[data-trigger="MANUAL"]')).toContainText('Ручной повтор');
   await expect(op.locator('[data-event-type="MANUAL_RETRY_REQUESTED"]')).toContainText('Партнёр исправил справочник');
-  await expect(op.locator('.status-line .badge--success')).toContainText('Выполнено');
+  await expect(op.getByRole('region', { name: 'Кратко' }).locator('.status-line .badge--success')).toContainText('Выполнено');
   expect(await executionCount(request, taskId)).toBe(1);
 
   await expect(page.getByRole('heading', { name: 'Выполнено', level: 2 })).toBeVisible({ timeout: 30_000 });

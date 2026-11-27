@@ -23,7 +23,12 @@ describe('вход и роли', () => {
     const backend = fakeBackend();
     render(<App config={config} />);
     expect(screen.getByRole('heading', { name: 'Вход' })).toBeInTheDocument();
-    expect(await screen.findByRole('status', { name: 'Внутренний сервис: Работает' })).toBeInTheDocument();
+    const indicator = await waitFor(() => {
+      const el = document.querySelector('.health[data-health-state="UP"]');
+      if (!el) throw new Error('health ещё не UP');
+      return el;
+    });
+    expect(indicator).toHaveTextContent('Внутренний сервисРаботает');
     expect(screen.queryByRole('navigation', { name: 'Основная навигация' })).not.toBeInTheDocument();
     const health = backend.calls.filter((c) => c.path.endsWith('/api/health'));
     expect(health.length).toBeGreaterThan(0);

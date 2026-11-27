@@ -112,7 +112,8 @@ async function openCard(routes: Record<string, Handler>) {
 describe('карточка задания оператора', () => {
   it('показывает задание, попытки, инцидент и аудит человекочитаемо', async () => {
     await openCard(cardRoutes());
-    expect(screen.getByText('Остановлена, нужен оператор')).toBeInTheDocument();
+    // Краткое состояние и подробности показывают одно и то же состояние доставки.
+    expect(screen.getAllByText('Остановлена, нужен оператор')).toHaveLength(2);
     expect(screen.getByText('Отказ внешней системы')).toBeInTheDocument();
     expect(document.querySelector('[data-incident-state="OPEN"]')).toHaveTextContent('Открыт');
     expect(screen.getByText('Задание создано')).toBeInTheDocument();
@@ -300,5 +301,109 @@ describe('очередь и реестр оператора', () => {
     });
     await renderAs('operator', '#/operator/receipts');
     expect(await screen.findByText('Вызовов с результатами ещё не было.')).toBeInTheDocument();
+  });
+});
+
+const RESOLVED = () =>
+  json(200, {
+    replayed: false,
+    taskId: T1,
+    incidentId: 7,
+    generation: 1,
+    previousState: 'OPEN',
+    newState: 'RESOLVED_WITHOUT_RESULT',
+    resolvedAt: '2026-11-27T10:03:00Z',
+    executionConfirmed: false,
+  });
+
+describe('G03-P2-001: безопасное подтверждение закрытия без результата', () => {
+  it('открывающий Enter и второй Enter не отправляют POST; фокус на «Отмена», затем возвращается на кнопку', async () => {
+    const { backend, user } = await openCard(cardRoutes({ [`POST ${base}/resolve-without-result`]: RESOLVED }));
+    const form = screen.getByRole('form', { name: 'Закрыть инцидент без результата' });
+    await user.type(within(form).getByLabelText('Причина (обязательно)'), 'Нельзя исправить повтором');
+    const opener = within(form).getByRole('button', { name: 'Закрыть без результата…' });
+    opener.focus();
+    await user.keyboard('{Enter}');
+    const dialog = screen.getByRole('dialog', { name: 'Закрыть инцидент без результата?' });
+    const confirm = within(dialog).getByRole('button', { name: 'Подтверждаю: закрыть без результата' });
+    const cancel = within(dialog).getByRole('button', { name: 'Отмена' });
+    expect(cancel).toHaveFocus();
+    expect(confirm).not.toHaveFocus();
+    expect(dialog).toHaveAccessibleDescription(/Внешний результат не создаётся/);
+
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+    expect(backend.apiCalls('POST', `${base}/resolve-without-result`)).toHaveLength(0);
+    expect(document.querySelector('[data-incident-state="OPEN"]')).toBeInTheDocument();
+  });
+
+  it('Tab/Shift+Tab циклятся внутри, Escape закрывает, явное подтверждение с клавиатуры отправляет один POST', async () => {
+    const { backend, user } = await openCard(cardRoutes({ [`POST ${base}/resolve-without-result`]: RESOLVED }));
+    const form = screen.getByRole('form', { name: 'Закрыть инцидент без результата' });
+    await user.type(within(form).getByLabelText('Причина (обязательно)'), 'Партнёр отменил');
+    const opener = within(form).getByRole('button', { name: 'Закрыть без результата…' });
+    await user.click(opener);
+    let dialog = screen.getByRole('dialog');
+    const confirm = () => within(screen.getByRole('dialog')).getByRole('button', { name: 'Подтверждаю: закрыть без результата' });
+    const cancel = () => within(screen.getByRole('dialog')).getByRole('button', { name: 'Отмена' });
+    await user.tab();
+    expect(confirm()).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(cancel()).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+    expect(backend.apiCalls('POST', `${base}/resolve-without-result`)).toHaveLength(0);
+
+    await user.keyboard('{Enter}');
+    dialog = screen.getByRole('dialog');
+    expect(dialog).toBeInTheDocument();
+    await user.tab({ shift: true });
+    expect(confirm()).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('Инцидент закрыт без результата. Исполнение не подтверждено.', { selector: '.notice' })).toBeInTheDocument();
+    expect(backend.apiCalls('POST', `${base}/resolve-without-result`)).toHaveLength(1);
+  });
+});
+
+describe('G03-P3-006 / P3-003: карточка оператора', () => {
+  it('единый бейдж «Нужен оператор»; инициаторская формулировка не используется', async () => {
+    await openCard(cardRoutes());
+    expect(screen.getAllByText('Нужен оператор').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('Возникла проблема, её разбирает оператор')).not.toBeInTheDocument();
+  });
+
+  it('порядок чтения: кратко → действия → подробности → попытки/журнал/сверки', async () => {
+    await openCard(cardRoutes());
+    const order = ['Кратко', 'Действия', 'Задание и доставка', 'Результат и инциденты', 'Попытки доставки', 'Журнал событий', 'История сверок'].map(
+      (name) => screen.getByRole('heading', { name, level: 2 }),
+    );
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i - 1]!.compareDocumentPosition(order[i]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    const summary = screen.getByRole('region', { name: 'Кратко' });
+    expect(summary).toHaveTextContent('Открытый инцидент');
+    expect(summary).not.toHaveTextContent('Открытый инцидентНет');
+    expect(summary).toHaveTextContent('HTTP_422');
+    expect(screen.getAllByRole('form', { name: 'Ручной повтор доставки' })).toHaveLength(1);
+  });
+
+  it('«Обновить» секции не теряет фокус ни при начале запроса, ни после ошибки', async () => {
+    let failAttempts = false;
+    const routes = cardRoutes();
+    const okAttempts = routes[`GET ${base}/attempts`]!;
+    const { user } = await openCard({
+      ...routes,
+      [`GET ${base}/attempts`]: (call) => (failAttempts ? 'network-error' : okAttempts(call)),
+    });
+    const section = screen.getByRole('region', { name: 'Попытки доставки' });
+    const refresh = within(section).getByRole('button', { name: 'Обновить' });
+    failAttempts = true;
+    await user.click(refresh);
+    expect(refresh).toHaveFocus();
+    expect(await within(section).findByRole('alert')).toBeInTheDocument();
+    expect(refresh).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
   });
 });

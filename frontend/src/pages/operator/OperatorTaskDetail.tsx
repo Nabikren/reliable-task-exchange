@@ -17,6 +17,7 @@ import {
   Facts,
   LoadingState,
   PageHeader,
+  RefreshButton,
 } from '../../components/ui';
 import { useAsync, type AsyncResult } from '../../hooks/useAsync';
 import {
@@ -56,12 +57,10 @@ function Section<T>({
     <section className="card section" aria-labelledby={id}>
       <div className="section__header">
         <h2 id={id}>{title}</h2>
-        <button type="button" className="btn btn--ghost btn--xs" onClick={reload} disabled={refreshing}>
-          {refreshing ? 'Обновление…' : 'Обновить'}
-        </button>
+        <RefreshButton className="btn btn--ghost btn--xs" onClick={reload} busy={refreshing} />
       </div>
       {state.status === 'loading' && <LoadingState />}
-      {state.status === 'error' && <ErrorState error={state.error} onRetry={reload} />}
+      {state.status === 'error' && <ErrorState error={state.error} onRetry={reload} busy={refreshing} />}
       {state.data !== undefined && children(state.data)}
     </section>
   );
@@ -85,7 +84,7 @@ function TaskFacts({ detail }: { detail: Detail }) {
   return (
     <>
       <p className="status-line">
-        <BusinessStatusBadge status={task.businessStatus} executionConfirmed={task.executionConfirmed} />
+        <BusinessStatusBadge status={task.businessStatus} executionConfirmed={task.executionConfirmed} short />
       </p>
       <p className="prewrap">{task.description}</p>
       <Facts
@@ -122,6 +121,45 @@ function TaskFacts({ detail }: { detail: Detail }) {
         <p className="muted">Запись отправки не найдена.</p>
       )}
     </>
+  );
+}
+
+/**
+ * Краткое состояние для разбора: бизнес-статус, доставка, подтверждение и открытый инцидент. Стоит в начале
+ * карточки (до действий), поэтому на mobile оператору не нужно листать описание и журналы, чтобы решить, что делать.
+ */
+function Summary({ detail, result }: { detail: Detail | undefined; result: OperatorResult | undefined }) {
+  if (!detail) return null;
+  const { task, delivery } = detail;
+  const open = result?.incidents.find((i) => i.state === 'OPEN');
+  return (
+    <section className="card section summary" aria-labelledby="sec-summary">
+      <h2 id="sec-summary">Кратко</h2>
+      <p className="status-line">
+        <BusinessStatusBadge status={task.businessStatus} executionConfirmed={task.executionConfirmed} short />
+      </p>
+      <Facts
+        items={[
+          ['Доставка', delivery ? label(OUTBOX_STATUS_LABELS, delivery.status) : label(DELIVERY_STATUS_LABELS, task.status)],
+          ['Исполнение', task.executionConfirmed ? 'Подтверждено внешней системой' : 'Не подтверждено'],
+          [
+            'Открытый инцидент',
+            open ? (
+              <>
+                {label(INCIDENT_OPEN_REASON_LABELS, open.openReason)} · с <DateTime value={open.openedAt} />
+              </>
+            ) : result ? (
+              'Нет'
+            ) : (
+              '—'
+            ),
+          ],
+          ...(delivery?.lastErrorCode
+            ? ([['Последняя ошибка', <CodeNote code={delivery.lastErrorCode} />]] as Array<[string, ReactNode]>)
+            : []),
+        ]}
+      />
+    </section>
   );
 }
 
@@ -371,22 +409,15 @@ export function OperatorTaskDetail({ taskId }: { taskId: string }) {
         {notice && <p className="notice">{notice}</p>}
       </div>
 
+      {/*
+        Порядок DOM = порядок чтения и Tab: краткое состояние → действия → подробности → длинные журналы.
+        На desktop те же блоки раскладываются grid-областями в две колонки без смены порядка DOM.
+      */}
       <div className="detail-grid">
-        <div className="stack">
-          <Section title="Задание и доставка" id="sec-task" result={task}>
-            {(d) => <TaskFacts detail={d} />}
-          </Section>
-          <Section title="Результат и инциденты" id="sec-result" result={result}>
-            {(r) => <ResultFacts result={r} />}
-          </Section>
-          <Section title="Попытки доставки" id="sec-attempts" result={attempts}>
-            {(a) => <AttemptList attempts={a} />}
-          </Section>
-          <Section title="Журнал событий" id="sec-audit" result={audit}>
-            {(e) => <AuditList events={e} />}
-          </Section>
+        <div className="detail-grid__summary">
+          <Summary detail={detail} result={result.state.data} />
         </div>
-        <div className="stack">
+        <div className="detail-grid__actions">
           <section className="card section" aria-labelledby="sec-actions">
             <h2 id="sec-actions">Действия</h2>
             {!detail && task.state.status === 'loading' && <LoadingState />}
@@ -420,6 +451,22 @@ export function OperatorTaskDetail({ taskId }: { taskId: string }) {
               onDone={(run) => onAction(`Сверка выполнена: ${label(RECONCILIATION_STATUS_LABELS, run.status)}. Ничего не исправлено.`)}
             />
           </section>
+        </div>
+        <div className="detail-grid__main stack">
+          <Section title="Задание и доставка" id="sec-task" result={task}>
+            {(d) => <TaskFacts detail={d} />}
+          </Section>
+          <Section title="Результат и инциденты" id="sec-result" result={result}>
+            {(r) => <ResultFacts result={r} />}
+          </Section>
+          <Section title="Попытки доставки" id="sec-attempts" result={attempts}>
+            {(a) => <AttemptList attempts={a} />}
+          </Section>
+          <Section title="Журнал событий" id="sec-audit" result={audit}>
+            {(e) => <AuditList events={e} />}
+          </Section>
+        </div>
+        <div className="detail-grid__history">
           <Section title="История сверок" id="sec-runs" result={runs}>
             {(list) =>
               list.length === 0 ? (

@@ -35,3 +35,13 @@ export function href(...segments: string[]): string {
 export function navigate(...segments: string[]): void {
   window.location.hash = href(...segments).slice(1);
 }
+
+/**
+ * Заменить текущий маршрут без новой записи истории (например, после явного выхода «Назад» не возвращает на
+ * адрес прошлого пользователя). replaceState не порождает hashchange, поэтому событие отправляется вручную.
+ */
+export function replaceRoute(...segments: string[]): void {
+  const url = `${window.location.pathname}${window.location.search}${href(...segments)}`;
+  window.history.replaceState(window.history.state, '', url);
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+}

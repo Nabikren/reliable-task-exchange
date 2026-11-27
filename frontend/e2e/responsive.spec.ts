@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import {
+  brokenWords,
   createTaskViaApi,
   expectNoHorizontalOverflow,
   login,
@@ -11,12 +12,14 @@ import {
 } from './helpers';
 
 /**
- * 7. Ширины 390×844 и 1280×800: вход, списки, карточки и формы действий доступны без горизонтальной прокрутки
- * страницы и без необработанных ошибок в консоли. Скриншоты сохраняются в игнорируемый test-results/screenshots.
+ * 7. Ширины 390×844, 1280×800 и 1440×900: вход, списки, карточки и формы действий доступны без горизонтальной
+ * прокрутки страницы, без разрывов обычных слов и без необработанных ошибок в консоли. Скриншоты сохраняются в
+ * игнорируемый test-results/screenshots.
  */
 const VIEWPORTS = [
   { name: 'mobile-390', width: 390, height: 844 },
   { name: 'desktop-1280', width: 1280, height: 800 },
+  { name: 'desktop-1440', width: 1440, height: 900 },
 ] as const;
 
 let problemTaskId = '';
@@ -44,6 +47,7 @@ function watchErrors(page: Page): string[] {
 
 async function check(page: Page, viewport: string, step: string) {
   await expectNoHorizontalOverflow(page, `${viewport}/${step}`);
+  expect(await brokenWords(page), `разрыв обычных слов: ${viewport}/${step}`).toEqual([]);
   await page.screenshot({ path: `test-results/screenshots/${viewport}-${step}.png`, fullPage: true });
 }
 
@@ -97,7 +101,9 @@ for (const vp of VIEWPORTS) {
     await resolve.getByRole('button', { name: 'Закрыть без результата…' }).click();
     const dialog = page.getByRole('dialog', { name: 'Закрыть инцидент без результата?' });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole('button', { name: 'Подтверждаю: закрыть без результата' })).toBeFocused();
+    // G03-P2-001: начальный фокус — безопасная «Отмена», не необратимое подтверждение.
+    await expect(dialog.getByRole('button', { name: 'Отмена' })).toBeFocused();
+    await expect(dialog.getByRole('button', { name: 'Подтверждаю: закрыть без результата' })).not.toBeFocused();
     await check(page, vp.name, '09-operator-dialog');
     await page.keyboard.press('Escape');
     await expect(dialog).toHaveCount(0);

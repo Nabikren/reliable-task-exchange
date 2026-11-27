@@ -49,7 +49,7 @@ h2,
 h3 {
   line-height: 1.25;
   margin: 0 0 0.5rem;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 h1 {
@@ -299,10 +299,17 @@ code {
 
 .prewrap {
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
-.break {
+/*
+ * Переносы: обычный текст переносится по словам (break-word рвёт только слово, которое не помещается в строку
+ * целиком). Агрессивный перенос в любом месте — только для машинных значений: UUID, URL, коды, токены,
+ * снимки JSON и действительно непрерывные пользовательские строки в узких ячейках.
+ */
+.break,
+.wrap-anywhere,
+code {
   overflow-wrap: anywhere;
 }
 
@@ -319,10 +326,41 @@ code {
   gap: 1rem;
 }
 
+.detail-grid > * {
+  min-width: 0;
+}
+
+/*
+ * Mobile: одна колонка в порядке DOM — кратко → действия → подробности → журналы.
+ * Desktop: те же блоки по grid-областям; порядок DOM (и Tab) не меняется.
+ */
 @media (min-width: 960px) {
   .detail-grid {
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    grid-template-rows: auto auto 1fr;
+    grid-template-areas:
+      'summary actions'
+      'main actions'
+      'history actions';
     align-items: start;
+  }
+
+  .detail-grid__summary {
+    grid-area: summary;
+  }
+
+  /* Колонка действий охватывает все строки: левая колонка (длинная) задаёт высоту строк без пустых разрывов. */
+  .detail-grid__actions {
+    grid-area: actions;
+    align-self: start;
+  }
+
+  .detail-grid__main {
+    grid-area: main;
+  }
+
+  .detail-grid__history {
+    grid-area: history;
   }
 }
 
@@ -397,7 +435,7 @@ code {
 .task-title {
   font-weight: 600;
   font-size: 1.1rem;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .section__header {
@@ -418,7 +456,7 @@ code {
   font-weight: 600;
   border: 1px solid transparent;
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .badge__icon {
@@ -545,10 +583,23 @@ code {
 .facts dd {
   margin: 0;
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 @media (max-width: 560px) {
+  .facts__row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+
+/* В узкой колонке (например, половина блока «Результат») термин идёт над значением, а не сжимает его до 1–2 слов. */
+.section,
+.callout {
+  container-type: inline-size;
+}
+
+@container (max-width: 30rem) {
   .facts__row {
     grid-template-columns: minmax(0, 1fr);
     gap: 0;
@@ -679,7 +730,8 @@ textarea[aria-invalid='true'] {
   text-align: center;
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled='true'] {
   opacity: 0.6;
   cursor: not-allowed;
 }
@@ -689,7 +741,7 @@ textarea[aria-invalid='true'] {
   color: #fff;
 }
 
-.btn--primary:hover:not(:disabled) {
+.btn--primary:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--brand-strong);
   color: #fff;
 }
@@ -700,7 +752,7 @@ textarea[aria-invalid='true'] {
   border-color: #aebccb;
 }
 
-.btn--secondary:hover:not(:disabled) {
+.btn--secondary:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--surface-muted);
 }
 
@@ -748,7 +800,7 @@ textarea[aria-invalid='true'] {
   text-align: left;
   vertical-align: top;
   border-bottom: 1px solid var(--border);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .table th {
@@ -865,7 +917,7 @@ textarea[aria-invalid='true'] {
 
 .discrepancies li {
   padding: 0.2rem 0;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .discrepancies li::before {

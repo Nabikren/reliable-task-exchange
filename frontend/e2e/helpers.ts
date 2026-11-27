@@ -117,3 +117,47 @@ export async function expectNoHorizontalOverflow(page: Page, where: string) {
   }));
   expect(scrollWidth, `горизонтальный overflow: ${where}`).toBeLessThanOrEqual(clientWidth);
 }
+
+/**
+ * Обычные слова (только буквы, 3–24 символа, отделённые пробелом/пунктуацией), разорванные переносом посередине:
+ * у такого слова клиентские прямоугольники лежат на разных строках. Машинные значения (code, .break,
+ * .wrap-anywhere, .snapshot, ссылки-названия) и действительно непрерывные строки длиннее 24 букв не проверяются.
+ */
+export async function brokenWords(page: Page, selector = 'main'): Promise<string[]> {
+  return page.evaluate((sel) => {
+    const out: string[] = [];
+    const word = /(?<![\p{L}\p{N}_-])\p{L}{3,24}(?![\p{L}\p{N}_-])/gu;
+    for (const root of Array.from(document.querySelectorAll(sel))) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const parent = node.parentElement;
+        if (!parent || parent.closest('code, .break, .wrap-anywhere, .snapshot, .task-link, .visually-hidden')) continue;
+        const text = node.textContent ?? '';
+        for (const match of text.matchAll(word)) {
+          const range = document.createRange();
+          range.setStart(node, match.index);
+          range.setEnd(node, match.index + match[0].length);
+          const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+          if (new Set(rects.map((r) => Math.round(r.top))).size > 1) out.push(match[0]);
+        }
+      }
+    }
+    return out;
+  }, selector);
+}
+
+/** Вход без перехода на «/» (сохраняет текущий адрес, чтобы проверить, куда попадёт пользователь). */
+export async function loginHere(page: Page, role: DemoRole) {
+  await page.getByLabel('Логин').fill(DEMO[role].username);
+  await page.getByLabel('Пароль').fill(DEMO[role].password);
+  await page.getByRole('button', { name: 'Войти' }).click();
+  await expect(page.getByRole('button', { name: 'Выйти' })).toBeVisible();
+}
+
+/** Описание активного элемента: тег и доступное имя (для проверок фокуса). */
+export async function activeElement(page: Page): Promise<{ tag: string; text: string }> {
+  return page.evaluate(() => {
+    const el = document.activeElement;
+    return { tag: el?.tagName ?? 'NONE', text: (el?.textContent ?? '').trim() };
+  });
+}

@@ -1,26 +1,24 @@
-import { useState } from 'react';
 import { useApi } from '../../auth/AuthContext';
 import {
   DateTime,
   EmptyState,
-  ErrorState,
-  LoadingState,
+  PagedState,
   PageHeader,
   Pagination,
   RefreshButton,
 } from '../../components/ui';
-import { useAsync } from '../../hooks/useAsync';
+import { usePagedList } from '../../hooks/usePagedList';
 import { href } from '../../routing/router';
 
 const PAGE_SIZE = 20;
 
 export function CompletedReport() {
   const api = useApi();
-  const [page, setPage] = useState(0);
-  const { state, reload, refreshing } = useAsync(
-    async (signal) => (await api.initiator.completed(page, PAGE_SIZE, signal)).data,
-    [api, page],
+  const list = usePagedList(
+    async (page, signal) => (await api.initiator.completed(page, PAGE_SIZE, signal)).data,
+    [api],
   );
+  const { state, reload, refreshing } = list;
 
   return (
     <section className="page" aria-labelledby="page-title">
@@ -31,8 +29,7 @@ export function CompletedReport() {
         Здесь только задания, исполнение которых подтвердила внешняя система. Принятые, но ещё не выполненные задания и
         проблемы, закрытые оператором без результата, сюда не попадают.
       </p>
-      {state.status === 'loading' && <LoadingState />}
-      {state.status === 'error' && <ErrorState error={state.error} onRetry={reload} />}
+      <PagedState list={list} />
       {state.data && state.data.items.length === 0 && (
         <EmptyState>
           <p>Подтверждённых выполненных заданий пока нет.</p>
@@ -65,7 +62,7 @@ export function CompletedReport() {
               ))}
             </tbody>
           </table>
-          <Pagination page={page} totalPages={state.data.totalPages} onPage={setPage} />
+          <Pagination list={list} />
         </>
       )}
     </section>

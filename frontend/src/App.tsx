@@ -1,6 +1,6 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import type { Role } from './api/types';
-import { AuthProvider, useAuth } from './auth/AuthContext';
+import { AuthProvider, useAuth, type Session } from './auth/AuthContext';
 import { HealthIndicator } from './components/HealthIndicator';
 import { readConfig, type AppConfig } from './config';
 import { ROLE_LABELS, label } from './i18n/labels';
@@ -11,7 +11,7 @@ import { MyTasks } from './pages/initiator/MyTasks';
 import { TaskDetail } from './pages/initiator/TaskDetail';
 import { AllTasks, IncidentQueue, Receipts } from './pages/operator/Lists';
 import { OperatorTaskDetail } from './pages/operator/OperatorTaskDetail';
-import { href, navigate, useRoute } from './routing/router';
+import { href, replaceRoute, useRoute } from './routing/router';
 import { useServiceHealth } from './useServiceHealth';
 
 interface NavItem {
@@ -85,7 +85,7 @@ function Routed({ route, roles }: { route: string[]; roles: Role[] }) {
 }
 
 function Shell({ config }: { config: AppConfig }) {
-  const { session, logout } = useAuth();
+  const { session, logout, lastEnd } = useAuth();
   const route = useRoute();
   const backend = useServiceHealth(config.backendBaseUrl);
   const emulator = useServiceHealth(config.emulatorBaseUrl);
@@ -93,10 +93,22 @@ function Shell({ config }: { config: AppConfig }) {
   const primary = roles[0];
   const routeKey = route.join('/');
 
-  // После входа без конкретного адреса — стартовый раздел роли; deep-link сохраняется.
+  // После входа без конкретного адреса — стартовый раздел роли. Deep-link до первого входа и адрес при истечении
+  // сеанса (401) сохраняются; после явного выхода следующий вход всегда начинается со стартового раздела роли,
+  // даже если «Назад» вернул в адресную строку маршрут прошлого пользователя.
+  const landed = useRef<Session | null>(null);
   useEffect(() => {
-    if (primary && route.length === 0) navigate(...DEFAULT_ROUTE[primary]);
-  }, [primary, route.length]);
+    if (!session || !primary) {
+      landed.current = null;
+      return;
+    }
+    if (landed.current === session) {
+      if (route.length === 0) replaceRoute(...DEFAULT_ROUTE[primary]);
+      return;
+    }
+    landed.current = session;
+    if (route.length === 0 || lastEnd === 'logout') replaceRoute(...DEFAULT_ROUTE[primary]);
+  }, [session, primary, route.length, lastEnd]);
 
   // Фокус на заголовок новой страницы — для клавиатуры и экранных дикторов.
   useEffect(() => {

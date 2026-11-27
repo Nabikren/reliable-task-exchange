@@ -177,7 +177,7 @@ export function RetryAction({ taskId, onDone }: { taskId: string; onDone: Action
         />
       </div>
       {state.phase !== 'unknown' && (
-        <button type="submit" className="btn btn--primary" disabled={state.phase === 'sending'}>
+        <button type="submit" className="btn btn--primary" aria-disabled={state.phase === 'sending' || undefined}>
           {state.phase === 'sending' ? 'Отправка…' : 'Запланировать повтор'}
         </button>
       )}
@@ -191,6 +191,8 @@ export function ResolveAction({ taskId, onDone }: { taskId: string; onDone: Acti
   const [reason, setReason] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  /** Безопасный начальный фокус диалога: «Отмена», а не необратимое подтверждение. */
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const send = useCallback(
     async (key: string, p: ReasonPayload): Promise<ResolveResponse> => (await api.operator.resolve(taskId, key, p)).data,
     [api, taskId],
@@ -239,13 +241,18 @@ export function ResolveAction({ taskId, onDone }: { taskId: string; onDone: Acti
         />
       </div>
       {state.phase !== 'unknown' && (
-        <button type="submit" className="btn btn--danger" disabled={state.phase === 'sending'}>
+        <button type="submit" className="btn btn--danger" aria-disabled={state.phase === 'sending' || undefined}>
           {state.phase === 'sending' ? 'Отправка…' : 'Закрыть без результата…'}
         </button>
       )}
       {confirming && (
-        <Dialog title="Закрыть инцидент без результата?" onClose={() => setConfirming(false)}>
-          <div className="callout callout--warning">
+        <Dialog
+          title="Закрыть инцидент без результата?"
+          onClose={() => setConfirming(false)}
+          initialFocus={cancelRef}
+          describedBy={`${fieldId}-warning`}
+        >
+          <div className="callout callout--warning" id={`${fieldId}-warning`}>
             <p>
               <strong>Внешний результат не создаётся.</strong> Инициатор увидит «Проблема закрыта без подтверждения
               результата»; в отчёт выполненных задание не попадёт.
@@ -265,7 +272,7 @@ export function ResolveAction({ taskId, onDone }: { taskId: string; onDone: Acti
             >
               Подтверждаю: закрыть без результата
             </button>
-            <button type="button" className="btn btn--secondary" onClick={() => setConfirming(false)}>
+            <button type="button" className="btn btn--secondary" ref={cancelRef} onClick={() => setConfirming(false)}>
               Отмена
             </button>
           </div>
@@ -308,7 +315,7 @@ export function ReconcileAction({ taskId, onDone }: { taskId: string; onDone: (r
           </p>
         )}
       </div>
-      <button type="button" className="btn btn--secondary" onClick={() => void run()} disabled={busy}>
+      <button type="button" className="btn btn--secondary" onClick={() => void run()} aria-disabled={busy || undefined} aria-busy={busy || undefined}>
         {busy ? 'Сверка…' : 'Сверить с внешней системой'}
       </button>
     </div>

@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
 import { formatDateTime, shortId } from '../format';
 import { describeError } from '../i18n/errors';
+import type { PagedList } from '../hooks/usePagedList';
 import { BUSINESS_STATUS_LABELS, BUSINESS_STATUS_SHORT, knownCode, label } from '../i18n/labels';
 
 export function DateTime({ value }: { value: string | null | undefined }) {
@@ -88,22 +89,88 @@ export function LoadingState({ text = 'Загрузка…' }: { text?: string }
   );
 }
 
-export function ErrorState({ error, onRetry, title = 'Не удалось загрузить данные' }: {
+/**
+ * Ошибка загрузки с «Повторить». Кнопка остаётся в DOM и активной во время повтора (aria-busy), поэтому фокус не
+ * теряется при начале запроса. Если после успешного повтора блок ошибки исчезает вместе с кнопкой под фокусом,
+ * фокус переходит на заголовок ближайшей секции/страницы, а не в BODY.
+ */
+export function ErrorState({ error, onRetry, title = 'Не удалось загрузить данные', busy = false }: {
   error: unknown;
   onRetry?: () => void;
   title?: string;
+  busy?: boolean;
 }) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  /** Пользователь нажал «Повторить» этой кнопкой (значит, фокус был на ней). */
+  const retried = useRef(false);
+  useEffect(() => {
+    const button = buttonRef.current;
+    const scope = button?.closest('section, .page') ?? null;
+    return () => {
+      if (!retried.current || !scope?.isConnected) return;
+      const active = document.activeElement;
+      if (active !== null && active !== document.body) return;
+      const heading = scope.querySelector<HTMLElement>('h1, h2');
+      if (!heading) return;
+      if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
+      heading.focus({ preventScroll: true });
+    };
+  }, []);
   return (
     <div className="state state--error" role="alert">
       <p>
         <strong>{title}.</strong> {describeError(error)}
       </p>
       {onRetry && (
-        <button type="button" className="btn btn--secondary btn--sm" onClick={onRetry}>
+        <BusyButton
+          ref={buttonRef}
+          className="btn btn--secondary btn--sm"
+          busy={busy}
+          busyText="Повтор…"
+          onClick={() => {
+            retried.current = document.activeElement === buttonRef.current;
+            onRetry();
+          }}
+        >
           Повторить
-        </button>
+        </BusyButton>
       )}
     </div>
+  );
+}
+
+/**
+ * Кнопка, которая на время запроса не становится нативно `disabled` (иначе браузер уводит фокус в BODY):
+ * aria-disabled + aria-busy и защита от повторного нажатия в обработчике.
+ */
+export function BusyButton({
+  busy,
+  busyText,
+  onClick,
+  children,
+  className,
+  ref,
+}: {
+  busy: boolean;
+  busyText: string;
+  onClick: () => void;
+  children: ReactNode;
+  className: string;
+  ref?: Ref<HTMLButtonElement>;
+}) {
+  return (
+    <button
+      type="button"
+      ref={ref}
+      className={className}
+      aria-disabled={busy || undefined}
+      aria-busy={busy || undefined}
+      onClick={() => {
+        if (!busy) onClick();
+      }}
+    >
+      {busy ? busyText : children}
+    </button>
   );
 }
 
@@ -111,29 +178,63 @@ export function EmptyState({ children }: { children: ReactNode }) {
   return <div className="state state--empty">{children}</div>;
 }
 
-export function Pagination({
-  page,
-  totalPages,
-  onPage,
-}: {
-  page: number;
-  totalPages: number;
-  onPage: (page: number) => void;
-}) {
-  if (totalPages <= 1) return null;
+/**
+ * Состояние загрузки списка с пагинацией: первая загрузка, переход на другую страницу и ошибка перехода.
+ * Строки на экране всегда принадлежат странице из подписи пагинатора; запрошенная страница названа отдельно.
+ */
+export function PagedState<T>({ list }: { list: PagedList<T> }) {
+  const { state, target, switching, switchFailed, reload, refreshing, stay } = list;
+  const shown = state.data ? state.data.page + 1 : null;
+  return (
+    <>
+      {state.status === 'loading' && <LoadingState />}
+      {switching && <LoadingState text={`Загружается страница ${target + 1}…`} />}
+      {state.status === 'error' && !switchFailed && <ErrorState error={state.error} onRetry={reload} busy={refreshing} />}
+      {switchFailed && (
+        <div className="state state--error" role="alert">
+          <p>
+            <strong>Страница {target + 1} не загрузилась.</strong> {describeError(state.error)} Ниже по-прежнему
+            страница {shown}.
+          </p>
+          <div className="actions">
+            <BusyButton className="btn btn--secondary btn--sm" busy={refreshing} busyText="Повтор…" onClick={reload}>
+              Повторить загрузку страницы {target + 1}
+            </BusyButton>
+            <button type="button" className="btn btn--ghost btn--sm" onClick={stay}>
+              Остаться на странице {shown}
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Пагинатор: подпись — из принятого ответа; переходы считаются от запрошенной страницы (быстрые клики не теряются). */
+export function Pagination<T>({ list }: { list: PagedList<T> }) {
+  const data = list.state.data;
+  if (!data || data.totalPages <= 1) return null;
+  const { target, goTo } = list;
+  const first = target <= 0;
+  const last = target + 1 >= data.totalPages;
   return (
     <nav className="pagination" aria-label="Страницы">
-      <button type="button" className="btn btn--secondary btn--sm" disabled={page <= 0} onClick={() => onPage(page - 1)}>
+      <button
+        type="button"
+        className="btn btn--secondary btn--sm"
+        aria-disabled={first || undefined}
+        onClick={() => !first && goTo(target - 1)}
+      >
         ← Назад
       </button>
-      <span>
-        Страница {page + 1} из {totalPages}
+      <span data-shown-page={data.page + 1}>
+        Страница {data.page + 1} из {data.totalPages}
       </span>
       <button
         type="button"
         className="btn btn--secondary btn--sm"
-        disabled={page + 1 >= totalPages}
-        onClick={() => onPage(page + 1)}
+        aria-disabled={last || undefined}
+        onClick={() => !last && goTo(target + 1)}
       >
         Вперёд →
       </button>
@@ -152,11 +253,15 @@ export function PageHeader({ title, children, id = 'page-title' }: { title: stri
   );
 }
 
-export function RefreshButton({ onClick, busy }: { onClick: () => void; busy: boolean }) {
+export function RefreshButton({ onClick, busy, className = 'btn btn--secondary btn--sm' }: {
+  onClick: () => void;
+  busy: boolean;
+  className?: string;
+}) {
   return (
-    <button type="button" className="btn btn--secondary btn--sm" onClick={onClick} disabled={busy}>
-      {busy ? 'Обновление…' : 'Обновить'}
-    </button>
+    <BusyButton className={className} busy={busy} busyText="Обновление…" onClick={onClick}>
+      Обновить
+    </BusyButton>
   );
 }
 
