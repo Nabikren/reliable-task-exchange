@@ -194,10 +194,40 @@ function Run-Frontend {
     Pass 'frontend typecheck/test/build'
 }
 
+function Get-HostIps([string] $Bind) {
+    # HostIp всех опубликованных портов после интерполяции Compose. Пустой env-file: проверяется умолчание
+    # docker-compose.yml, а не локальный .env.
+    $empty = Join-Path $Root '.verify\empty.env'
+    Set-Content -Path $empty -Value '' -Encoding ascii
+    $saved = $env:RTE_HOST_BIND_ADDRESS
+    try {
+        if ($Bind) { $env:RTE_HOST_BIND_ADDRESS = $Bind } else { Remove-Item Env:RTE_HOST_BIND_ADDRESS -ErrorAction SilentlyContinue }
+        $json = (& docker compose --env-file $empty config --format json) -join "`n"
+        if ($LASTEXITCODE -ne 0) { Fail "docker compose config --format json (exit $LASTEXITCODE)" }
+    } finally {
+        if ($null -eq $saved) { Remove-Item Env:RTE_HOST_BIND_ADDRESS -ErrorAction SilentlyContinue } else { $env:RTE_HOST_BIND_ADDRESS = $saved }
+    }
+    $cfg = $json | ConvertFrom-Json
+    $pairs = foreach ($svc in $cfg.services.PSObject.Properties) {
+        foreach ($port in @($svc.Value.ports)) { if ($port) { "$($svc.Name)=$($port.host_ip)" } }
+    }
+    return (($pairs | Sort-Object) -join ',')
+}
+
 function Run-Config {
     Step '3. docker compose config'
     Invoke-Native 'docker' @('compose', 'config', '-q')
     Pass 'docker compose config'
+    # G02-P2-003: по умолчанию все три host-порта (включая frontend-proxy к control API эмулятора) — только loopback.
+    Expect-Eq 'HostIp по умолчанию' (Get-HostIps '') 'backend=127.0.0.1,emulator=127.0.0.1,frontend=127.0.0.1'
+    Expect-Eq 'HostIp при RTE_HOST_BIND_ADDRESS=0.0.0.0' (Get-HostIps '0.0.0.0') 'backend=0.0.0.0,emulator=0.0.0.0,frontend=0.0.0.0'
+}
+
+function Check-Bindings {
+    $bind = if ($env:RTE_HOST_BIND_ADDRESS) { $env:RTE_HOST_BIND_ADDRESS } else { EnvVal 'RTE_HOST_BIND_ADDRESS' '127.0.0.1' }
+    Expect-Eq 'backend опубликован на' ((& docker compose -p $VerifyProject port backend 8080) -join ',') "${bind}:$($env:BACKEND_PORT)"
+    Expect-Eq 'emulator опубликован на' ((& docker compose -p $VerifyProject port emulator 8081) -join ',') "${bind}:$($env:EMULATOR_PORT)"
+    Expect-Eq 'frontend опубликован на' ((& docker compose -p $VerifyProject port frontend 80) -join ',') "${bind}:$($env:FRONTEND_PORT)"
 }
 
 function Check-HealthAll {
@@ -210,7 +240,7 @@ function Check-HealthAll {
 
 function Check-Data([string] $Phase) {
     Expect-Eq "[$Phase] backend flyway V1..V3" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true'
-    Expect-Eq "[$Phase] emulator flyway V1..V2" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true'
+    Expect-Eq "[$Phase] emulator flyway V1..V3" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null") '1:true,2:true,3:true'
     Expect-Eq "[$Phase] backend seed" (Sql 'backend-db' $BackendDbUser $BackendDbName "select string_agg(username||'/'||role, ',' order by id) from demo_user") 'initiator/INITIATOR,operator/OPERATOR'
     Expect-Eq "[$Phase] emulator seed" (Sql 'emulator-db' $EmulatorDbUser $EmulatorDbName "select count(*) from emulator_setting where setting_key = 'instance.label'") '1'
 }
@@ -223,6 +253,7 @@ function Run-Stack {
     $running = @(& docker compose -p $VerifyProject ps --status running -q).Count
     if ($running -eq 5) { Pass 'запущено 5 контейнеров' } else { Fail "ожидалось 5 контейнеров, запущено $running" }
     Check-HealthAll
+    Check-Bindings
     Check-Data 'after up'
 
     Step '5. Серверное разграничение ролей (seed-пользователи, HTTP Basic)'

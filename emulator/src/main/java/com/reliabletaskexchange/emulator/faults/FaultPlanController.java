@@ -17,7 +17,8 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Control API сценария сбоев. <strong>Только локальный демонстрационный стенд:</strong> без аутентификации,
- * доступен лишь в Compose-сети и через порт эмулятора на localhost. Не production API.
+ * доступен в Compose-сети и через host-порты стенда (порт эмулятора и frontend-proxy {@code /emulator/*}), которые
+ * по умолчанию привязаны к {@code 127.0.0.1} ({@code RTE_HOST_BIND_ADDRESS}). Не production API.
  *
  * <ul>
  *   <li>{@code GET /api/control/fault-plan} — текущий план;</li>

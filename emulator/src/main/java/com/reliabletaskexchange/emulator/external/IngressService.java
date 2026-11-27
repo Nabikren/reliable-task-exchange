@@ -18,9 +18,16 @@ import org.springframework.transaction.annotation.Transactional;
  * Приём доставки задания — одна короткая транзакция без исполнения и без сетевых вызовов:
  * расход delivery-fault, отказ до принятия либо создание/проверка операции, сохранение попытки и событие журнала.
  *
- * <p>Гонки разрешает PostgreSQL: {@code insert ... on conflict do nothing} по {@code ext_operation.business_key}
+ * <p>Порядок: сначала read-only проверка идентичности (известный {@code businessKey} с другим taskId/данными,
+ * известный {@code attemptId} с другим businessKey/данными — {@code 409}), и только затем расход delivery-fault.
+ * Поэтому конфликт никогда не маскируется отклоняющим fault и не уменьшает {@code deliveryRemaining}; fault
+ * моделирует доступность endpoint только для непротиворечивых запросов (новых и повторов).
+ *
+ * <p>Гонки разрешает PostgreSQL, а не JVM: после расхода отклоняющего fault (строка плана заблокирована до commit)
+ * идентичность проверяется повторно; {@code insert ... on conflict do nothing} по {@code ext_operation.business_key}
  * и {@code ext_delivery_attempt.attempt_id} ждёт фиксации конкурирующей транзакции и затем видит её строку.
- * Конфликт откатывает транзакцию целиком, поэтому fault не расходуется и исходные данные не перезаписываются.
+ * Конфликт или {@link OperationRace} откатывает транзакцию целиком — вместе с расходом fault, — поэтому последняя
+ * единица fault не теряется, а повтор выдаёт корректный {@code 202} или {@code 409}.
  */
 @Service
 public class IngressService {
@@ -70,6 +77,9 @@ public class IngressService {
     @Transactional
     public Decision process(IncomingTask task) {
         Instant now = now();
+        String fingerprint = task.fingerprint();
+        // Read-only precheck до расхода fault: конфликт всегда 409 и не тратит отклоняющий режим.
+        checkIdentity(task, fingerprint);
         DeliveryFaultMode mode = faults.consumeDelivery(now);
         Rejected rejected = switch (mode) {
             case UNAVAILABLE -> new Rejected(503, "SERVICE_UNAVAILABLE", mode);
@@ -78,6 +88,9 @@ public class IngressService {
             case NORMAL, LOSE_RESPONSE_AFTER_EXECUTION -> null;
         };
         if (rejected != null) {
+            // Конкурент мог создать конфликтующую операцию/попытку между precheck и расходом: повторная проверка
+            // при заблокированной строке плана; конфликт откатывает и расход fault.
+            checkIdentity(task, fingerprint);
             IngressOutcome outcome = switch (mode) {
                 case UNAVAILABLE -> IngressOutcome.FAULT_UNAVAILABLE;
                 case TEMPORARY_ERROR -> IngressOutcome.FAULT_TEMPORARY_ERROR;
@@ -89,7 +102,6 @@ public class IngressService {
         }
 
         boolean loseResponse = mode == DeliveryFaultMode.LOSE_RESPONSE_AFTER_EXECUTION;
-        String fingerprint = task.fingerprint();
         boolean newOperation = false;
         Optional<ExistingOperation> existing = repository.findOperation(task.businessKey());
         if (existing.isEmpty()) {
@@ -117,6 +129,20 @@ public class IngressService {
         repository.insertEvent(outcome, 202, loseResponse ? mode.name() : null, task.attemptId(), task.businessKey(), task.taskId(),
                 loseResponse ? "Response will be lost after execution" : null, now);
         return new Accepted(outcome, loseResponse);
+    }
+
+    /** Известный attemptId проверяется первым: повтор attemptId с другим содержимым — всегда ATTEMPT_ID_CONFLICT. */
+    private void checkIdentity(IncomingTask task, String fingerprint) {
+        Optional<ExistingAttempt> attempt = repository.findAttempt(task.attemptId());
+        if (attempt.isPresent() && (!attempt.get().businessKey().equals(task.businessKey())
+                || !attempt.get().fingerprint().equals(fingerprint))) {
+            throw new Conflict("ATTEMPT_ID_CONFLICT", "attemptId was already used with different content");
+        }
+        Optional<ExistingOperation> operation = repository.findOperation(task.businessKey());
+        if (operation.isPresent() && (!operation.get().taskId().equals(task.taskId())
+                || !operation.get().fingerprint().equals(fingerprint))) {
+            throw new Conflict("BUSINESS_KEY_CONFLICT", "businessKey is already bound to another taskId or payload");
+        }
     }
 
     /** Журнал отказа, когда транзакция приёма откатилась (конфликт) или запрос невалиден. */

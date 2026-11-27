@@ -1,6 +1,12 @@
-# Reliable Task Exchange — локальный стек (этапы C01–C04).
+# Reliable Task Exchange — локальный стек (этапы C01–C04R1).
 # Запуск: docker compose up -d --build --wait
 # Остановка без потери данных: docker compose down   (данные удаляет только явный `down -v`)
+#
+# Опубликованные host-порты (frontend, backend, emulator) по умолчанию слушают только loopback
+# (RTE_HOST_BIND_ADDRESS=127.0.0.1). Control/diagnostics API эмулятора не аутентифицирован и доступен также через
+# frontend-proxy /emulator/*, поэтому привязка общая для всех трёх портов. RTE_HOST_BIND_ADDRESS=0.0.0.0 —
+# осознанный LAN-демо-режим: ВНИМАНИЕ, тогда любой узел сети может менять fault plan и читать диагностику.
+# Связь контейнеров между собой (по именам сервисов) от этой настройки не зависит.
 
 name: reliable-task-exchange
 
@@ -67,7 +73,7 @@ services:
       - backend-data
       - integration
     ports:
-      - "${BACKEND_PORT:-8080}:8080"
+      - "${RTE_HOST_BIND_ADDRESS:-127.0.0.1}:${BACKEND_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
       interval: 10s
@@ -99,7 +105,7 @@ services:
       - emulator-data
       - integration
     ports:
-      - "${EMULATOR_PORT:-8081}:8081"
+      - "${RTE_HOST_BIND_ADDRESS:-127.0.0.1}:${EMULATOR_PORT:-8081}:8081"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/api/health"]
       interval: 10s
@@ -125,7 +131,7 @@ services:
     networks:
       - integration
     ports:
-      - "${FRONTEND_PORT:-3000}:80"
+      - "${RTE_HOST_BIND_ADDRESS:-127.0.0.1}:${FRONTEND_PORT:-3000}:80"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
       interval: 10s

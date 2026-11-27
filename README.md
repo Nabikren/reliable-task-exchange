@@ -6,12 +6,14 @@
 
 ## Статус
 
-**Этап C04 — сохраняемый эмулятор внешней системы.** Поверх C01–C03 (идемпотентное создание заданий,
+**Этап C04 (+ коррекция C04R1) — сохраняемый эмулятор внешней системы.** Поверх C01–C03 (идемпотентное создание заданий,
 outbox worker с lease, новым `attempt_id` на каждую отправку и бесконечными повторами) эмулятор стал
 самостоятельным внешним сервисом со своей PostgreSQL: принимает задания по контракту v1, отделяет принятие от
 фактического исполнения, исполняет каждый `businessKey` не более одного раза, детерминированно воспроизводит
 сбои и сохраняет результаты для будущего callback C05. В обычном Compose доставка **включена**, отправка
-результатов — выключена до C05 (см. «Ограничения этапа C04»).
+результатов — выключена до C05 (см. «Ограничения этапа C04»). C04R1: конфликт идентичности не маскируется
+fault, постоянный отказ получателя результата терминален (`PARKED`), таймауты callback классифицируются точно,
+а опубликованные порты стенда по умолчанию слушают только `127.0.0.1`.
 
 ## Структура
 
@@ -51,6 +53,17 @@ docker compose up -d --build --wait
 
 `--wait` дожидается healthcheck всех пяти контейнеров: `backend-db`, `emulator-db`, `backend`, `emulator`,
 `frontend`. Без `.env` Compose использует те же значения по умолчанию, что и в `.env.example`.
+
+**Только локальная машина по умолчанию.** Порты frontend, backend и emulator публикуются на
+`RTE_HOST_BIND_ADDRESS` (по умолчанию `127.0.0.1`): control/diagnostics API эмулятора не аутентифицирован и
+доступен также через frontend-proxy `/emulator/*`, поэтому привязка общая для всех трёх портов. Для
+осознанного LAN-демо:
+
+```bash
+RTE_HOST_BIND_ADDRESS=0.0.0.0 docker compose up -d --wait   # ВНИМАНИЕ: любой узел сети сможет менять fault plan
+```
+
+Связь контейнеров между собой (по именам сервисов) от этой настройки не зависит.
 
 ## Адреса сервисов
 
@@ -306,7 +319,8 @@ curl -s -X POST $E/reset                                      # NORMAL
 | `RTE_EMULATOR_RESULTS_ENABLED` | `false` | отправка результатов в backend (до C05 — выключено) |
 | `RTE_EMULATOR_RESULTS_CALLBACK_BASE_URL` | `http://localhost:8080` (Compose: `http://backend:8080`) | получатель результатов |
 | `RTE_EMULATOR_RESULTS_CONNECT_TIMEOUT` / `_REQUEST_TIMEOUT` | `2s` / `5s` | таймауты отправки результата |
-| `RTE_EMULATOR_RESULTS_BACKOFF_BASE` / `_CAP` | `1s` / `1m` | повторы отправки (без лимита) |
+| `RTE_EMULATOR_RESULTS_BACKOFF_BASE` / `_CAP` | `1s` / `1m` | повторы временных сбоев отправки (без лимита); постоянный отказ (`3xx`, `4xx` кроме `408`/`425`/`429`) → `PARKED` без повторов |
+| `RTE_HOST_BIND_ADDRESS` (Compose) | `127.0.0.1` | адрес хоста для портов frontend/backend/emulator; `0.0.0.0` — LAN-демо без аутентификации |
 
 ## Тесты и проверки
 
@@ -326,13 +340,14 @@ scripts/verify.sh
 `powershell -ExecutionPolicy Bypass -Command "& .\scripts\verify.ps1 -Steps maven,frontend"`
 (при запуске через `-File` список шагов не разбивается на элементы — используйте `-Command`).
 
-1. `config` — `docker compose config -q`;
+1. `config` — `docker compose config -q` и проверка `HostIp` всех трёх опубликованных портов: по умолчанию
+   `127.0.0.1`, при `RTE_HOST_BIND_ADDRESS=0.0.0.0` — `0.0.0.0`;
 2. `maven` — `mvnw verify`: unit/web-slice тесты (Surefire) и Testcontainers-тесты на реальном
    PostgreSQL 17 для каждой БД (Failsafe, `*IT`). Без локального JDK 21 выполняется в контейнере
    `eclipse-temurin:21` с доступом к Docker socket;
 3. `frontend` — `npm ci`, `npm run typecheck`, `npm test`, `npm run build`;
 4. `stack` — чистый `build`/`up` в **отдельном** Compose-проекте `rte-verify` (порты 13000/18080/18081,
-   собственные volume), health всех сервисов и прокси frontend, серверная проверка ролей, изоляция БД
+   собственные volume), фактическая привязка портов (`docker compose port`), health всех сервисов и прокси frontend, серверная проверка ролей, изоляция БД
    (сеть, роли, таблицы), HTTP-smoke создания задания (`201` → повтор `200` → другой payload `409`,
    по одной строке task/idempotency/audit/outbox), доставка в эмулятор до `DELIVERY_ACCEPTED` с независимой
    проверкой `executionCount = 1` через API и SQL emulator-db, smoke потери ответа после исполнения (первая
@@ -371,11 +386,14 @@ retry:
 | Тест | Что доказывает |
 |---|---|
 | `ExternalTaskIngressIT` | `202` и отдельное исполнение, result outbox, `executionCount = 1`; новый `attemptId` — новая попытка без исполнения; идемпотентный повтор и `409` конфликтов без перезаписи; `400`/`422` без `500` и с журналом; append-only в БД; пагинация диагностики |
-| `IngressConcurrencyIT` | 16 одновременных разных `attemptId` одного `businessKey` → одна операция; 16 одинаковых → одна попытка; 4 конкурентных исполнителя → ровно одно исполнение на ключ |
+| `IngressConcurrencyIT` | 16 одновременных разных `attemptId` одного `businessKey` → одна операция; 16 одинаковых → одна попытка; 4 конкурентных исполнителя → ровно одно исполнение на ключ; гонка новой операции под отклоняющим fault тратит его ровно один раз; конфликтующие `taskId` в гонке — один `503`, остальные `202`/`409`; конфликт, появившийся между проверкой и расходом fault, откатывает расход |
+| `ConflictBeforeFaultIT` | для `UNAVAILABLE`/`TEMPORARY_ERROR`/`CONTENT_REJECTED` конфликты `businessKey` и `attemptId` получают `409`, план (режим, счётчик, версия) не меняется; следующий корректный запрос получает fault ровно один раз |
 | `FaultModesIT` | control API (замена, сброс, CAS, валидация); каждый delivery-режим; последний fault тратится ровно одним из 10 параллельных запросов; потеря ответа после исполнения через TCP-таймаут и повтор с новым `attemptId` при одном исполнении |
-| `ResultSenderIT` | все result-режимы против локального HTTP-приёмника, задержка по управляемым часам, план фиксируется при принятии, повторы и строгий порядок отправок |
-| `EmulatorRestartIT` | принятая операция, попытки и fault plan переживают перезапуск; сбой посреди исполнения откатывается и не теряет операцию |
-| `EmulatorSchemaUpgradeIT`, `EmulatorMigrationIT` | `V2` поверх `V1`, `flyway validate`, только собственные таблицы |
+| `ResultSenderIT` | все result-режимы против локального HTTP-приёмника, задержка по управляемым часам, план фиксируется при принятии, повторы и строгий порядок отправок; `400/404/409/422/302/410` → одна попытка и `PARKED`; `408/425/429/500/503`, зависание и обрыв → `PENDING` и повтор; `2xx` → `DELIVERED`; припаркованная отправка блокирует цепочку `DUPLICATE`/`OLD_AFTER_NEW`; устаревшая lease не паркует новую попытку; ограничения БД для `PARKED` |
+| `ResultHttpClientTransportTest` | настоящий TCP-сервер: принятое соединение без заголовков → `RESPONSE_TIMEOUT` в пределах deadline и закрытое клиентом соединение; RST → `CONNECTION_FAILED`; отказ в соединении → `CONNECTION_FAILED`; цепочка причин (`CONNECT_TIMEOUT`); таблица классификации статусов |
+| `LocalOnlyComposeBindingTest` | все три `ports` в `docker-compose.yml` привязаны к `${RTE_HOST_BIND_ADDRESS:-127.0.0.1}` |
+| `EmulatorRestartIT` | принятая операция, попытки и fault plan переживают перезапуск; сбой посреди исполнения откатывается и не теряет операцию; `PARKED` не возвращается в очередь после перезапуска |
+| `EmulatorSchemaUpgradeIT`, `EmulatorMigrationIT` | `V2` поверх `V1`, `V3` поверх `V2` с существующими result-данными, свежая схема `V1..V3`, `flyway validate`, только собственные таблицы |
 | `IncomingTaskTest` | разбор и валидация контракта v1, отпечаток |
 
 Сквозной сценарий «настоящий backend C03 + настоящий эмулятор» (нормальная доставка и потеря ответа после
@@ -402,7 +420,7 @@ npm run dev                  # Vite dev server :5173, проксирует /back
 - backend: `backend/src/main/resources/db/migration` (`V1__demo_users.sql`,
   `V2__tasks_idempotency_audit_outbox.sql`, `V3__delivery_worker_attempts.sql`).
 - emulator: `emulator/src/main/resources/db/migration` (`V1__emulator_settings.sql`,
-  `V2__external_operations_faults_results.sql`).
+  `V2__external_operations_faults_results.sql`, `V3__result_dispatch_parked.sql`).
 - Новые изменения — только новыми файлами `V<N>__<описание>.sql`; применённые миграции не редактируются.
 - Hibernate работает в режиме `ddl-auto=validate`: схема меняется только миграциями.
 - Применённые версии: `select version, description, success from flyway_schema_history;`.
@@ -423,7 +441,10 @@ docker compose up -d --wait   # повторный запуск с теми же
 - Backend ещё не принимает результаты (`POST /api/external/results` — C05), поэтому отправка результатов
   эмулятора выключена: сообщения сохраняются в result outbox и видны через диагностику. Inbox,
   reconciliation и «Считать выполненным» — следующие этапы; `DELIVERY_ACCEPTED` — только подтверждение приёма.
-- Control и diagnostics API эмулятора — локальный демонстрационный механизм без аутентификации, не production API.
+- Control и diagnostics API эмулятора — локальный демонстрационный механизм без аутентификации, не production API;
+  поэтому порты стенда по умолчанию слушают только `127.0.0.1` (`RTE_HOST_BIND_ADDRESS`).
+- Ручного повтора припаркованной (`PARKED`) отправки результата нет: такая отправка и следующие отправки той же
+  операции остаются для диагностики.
 - Потеря ответа моделируется удержанием запроса без ответа (до `RTE_EMULATOR_LOSE_RESPONSE_HOLD`), а не обрывом
   соединения с частичным телом.
 - Журнал входящих запросов эмулятора растёт без ограничения срока хранения (демо-стенд).

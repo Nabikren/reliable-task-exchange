@@ -40,7 +40,8 @@ public class DiagnosticsController {
     }
 
     public record DispatchView(long dispatchId, int dispatchSeq, UUID messageId, String state, Instant dueAt,
-            int attemptCount, String lastErrorCode, Instant deliveredAt, List<SendAttemptView> sendAttempts) {
+            int attemptCount, String lastErrorCode, Instant deliveredAt, Instant parkedAt,
+            List<SendAttemptView> sendAttempts) {
     }
 
     public record MessageView(UUID messageId, int messageSeq, String resultStatus, Instant externalCreatedAt,
@@ -56,7 +57,8 @@ public class DiagnosticsController {
     }
 
     public record Summary(long operations, long acceptedNotExecuted, long executions, int maxExecutionsPerBusinessKey,
-            long attempts, long ingressEvents, long resultMessages, long pendingDispatches, long deliveredDispatches) {
+            long attempts, long ingressEvents, long resultMessages, long pendingDispatches, long deliveredDispatches,
+            long parkedDispatches) {
     }
 
     public record IngressView(long eventId, Instant receivedAt, String outcome, int httpStatus, String faultMode,
@@ -120,14 +122,14 @@ public class DiagnosticsController {
                 .list();
         List<DispatchView> dispatches = jdbc.sql("""
                 select dispatch_id, dispatch_seq, message_id, state, due_at, attempt_count, last_error_code,
-                       delivered_at
+                       delivered_at, parked_at
                 from ext_result_dispatch where business_key = :bk order by dispatch_seq
                 """)
                 .param("bk", businessKey)
                 .query((rs, n) -> new DispatchView(rs.getLong("dispatch_id"), rs.getInt("dispatch_seq"),
                         rs.getObject("message_id", UUID.class), rs.getString("state"), instant(rs, "due_at"),
                         rs.getInt("attempt_count"), rs.getString("last_error_code"), nullable(rs, "delivered_at"),
-                        sendAttempts(rs.getLong("dispatch_id"))))
+                        nullable(rs, "parked_at"), sendAttempts(rs.getLong("dispatch_id"))))
                 .list();
         return new OperationDetail(operation, attempts, messages, dispatches);
     }
@@ -161,13 +163,14 @@ public class DiagnosticsController {
                        (select count(*) from ext_delivery_attempt) as attempts,
                        (select count(*) from ext_ingress_event) as ingress,
                        (select count(*) from ext_result_message) as messages,
-                       (select count(*) from ext_result_dispatch where state <> 'DELIVERED') as pending,
-                       (select count(*) from ext_result_dispatch where state = 'DELIVERED') as delivered
+                       (select count(*) from ext_result_dispatch where state in ('PENDING', 'IN_PROGRESS')) as pending,
+                       (select count(*) from ext_result_dispatch where state = 'DELIVERED') as delivered,
+                       (select count(*) from ext_result_dispatch where state = 'PARKED') as parked
                 """)
                 .query((rs, n) -> new Summary(rs.getLong("operations"), rs.getLong("accepted_not_executed"),
                         rs.getLong("executions"), rs.getInt("max_per_key"), rs.getLong("attempts"),
                         rs.getLong("ingress"), rs.getLong("messages"), rs.getLong("pending"),
-                        rs.getLong("delivered")))
+                        rs.getLong("delivered"), rs.getLong("parked")))
                 .single();
     }
 

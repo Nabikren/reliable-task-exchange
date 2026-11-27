@@ -9,7 +9,7 @@ public class ResultSender {
 
     private static final Logger log = LoggerFactory.getLogger(ResultSender.class);
 
-    public record TickResult(int recovered, int delivered, int failed, int stale) {
+    public record TickResult(int recovered, int delivered, int failed, int parked, int stale) {
     }
 
     private final ResultDispatchTransactions transactions;
@@ -26,8 +26,9 @@ public class ResultSender {
         int recovered = transactions.recoverExpired(batchSize);
         int delivered = 0;
         int failed = 0;
+        int parked = 0;
         int stale = 0;
-        while (delivered + failed + stale < batchSize && !Thread.currentThread().isInterrupted()) {
+        while (delivered + failed + parked + stale < batchSize && !Thread.currentThread().isInterrupted()) {
             Optional<ResultDispatchTransactions.Claim> claim = transactions.claimNext();
             if (claim.isEmpty()) {
                 break;
@@ -37,12 +38,16 @@ public class ResultSender {
                 stale++;
             } else if (result.delivered()) {
                 delivered++;
+            } else if (result.disposition() == ResultHttpClient.Disposition.PERMANENT) {
+                parked++;
+                log.warn("Result send rejected permanently, dispatch parked messageId={} attempt={} errorCode={}",
+                        claim.get().messageId(), claim.get().attemptNumber(), result.errorCode());
             } else {
                 failed++;
                 log.info("Result send failed messageId={} attempt={} errorCode={}", claim.get().messageId(),
                         claim.get().attemptNumber(), result.errorCode());
             }
         }
-        return new TickResult(recovered, delivered, failed, stale);
+        return new TickResult(recovered, delivered, failed, parked, stale);
     }
 }

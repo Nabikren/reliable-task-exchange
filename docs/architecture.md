@@ -200,15 +200,19 @@ stateDiagram-v2
 | `ext_ingress_event` | журнал каждого распознанного входа, включая отказы до принятия, конфликты и невалидные запросы; append-only |
 | `ext_fault_plan` | одна строка: delivery- и result-режимы с конечными счётчиками, задержка, `version` |
 | `ext_result_message` | логические сообщения результата (`message_id`, статус, `external_created_at`); append-only |
-| `ext_result_dispatch` | result outbox: отправки сообщений (`dispatch_seq` задаёт порядок), lease, `due_at` |
-| `ext_result_send_attempt` | история HTTP-отправок результата; допускается только одно завершение открытой попытки |
+| `ext_result_dispatch` | result outbox: отправки сообщений (`dispatch_seq` задаёт порядок), lease, `due_at`; `PENDING`/`IN_PROGRESS`/`DELIVERED`/`PARKED` (V3: `parked_at`, обязательный `last_error_code`) |
+| `ext_result_send_attempt` | история HTTP-отправок результата: `DELIVERED`/`FAILED`/`REJECTED`/`ABANDONED`; допускается только одно завершение открытой попытки |
 
 Транзакционные границы:
 
-1. **Приём** (одна транзакция, без исполнения и сети): расход delivery-fault → отказ до принятия (`503`/`422`,
-   событие журнала) либо `insert ext_operation … on conflict do nothing` / проверка `taskId` и отпечатка →
-   `insert ext_delivery_attempt … on conflict do nothing` / проверка повтора → событие журнала. Для новой
-   операции в той же транзакции фиксируется result plan. Конфликт откатывает всё (в том числе расход fault).
+1. **Приём** (одна транзакция, без исполнения и сети): read-only проверка идентичности (известный `attemptId`
+   с другим содержимым → `409 ATTEMPT_ID_CONFLICT`, известный `businessKey` с другим `taskId`/данными →
+   `409 BUSINESS_KEY_CONFLICT`) → расход delivery-fault → для отклоняющего режима повторная проверка
+   идентичности при заблокированной строке плана и отказ до принятия (`503`/`422`, событие журнала) либо
+   `insert ext_operation … on conflict do nothing` / проверка `taskId` и отпечатка → `insert ext_delivery_attempt
+   … on conflict do nothing` / проверка повтора → событие журнала. Для новой операции в той же транзакции
+   фиксируется result plan. Конфликт никогда не маскируется fault и не тратит его: конфликт или гонка вставки
+   откатывают всё (в том числе расход fault), гонка повторяется один раз и даёт `202` или `409` (C04R1).
 2. **Исполнение** (отдельная транзакция): `select … for update skip locked` готовой операции → `insert
    ext_execution` → `ACCEPTED → EXECUTED` → сообщения и отправки result outbox. Фоновый исполнитель — один поток
    (`RTE_EMULATOR_EXECUTION_POLL_INTERVAL`, 500 мс). Падение до commit откатывает всё; операция остаётся ACCEPTED.
@@ -216,9 +220,13 @@ stateDiagram-v2
    в обработчике запроса, затем ответ не отправляется (запрос удерживается `RTE_EMULATOR_LOSE_RESPONSE_HOLD`).
 4. **Отправка результата** (worker, выключен до C05): короткая транзакция захвата отправки (`for update skip
    locked`, lease, открытая попытка) → HTTP вне транзакции (deadline `connect + request`) → CAS-завершение по
-   `dispatch_id + lease_token`. Неуспех — повтор с backoff без лимита; истёкшая lease → попытка `ABANDONED`.
+   `dispatch_id + lease_token`. `2xx` → `DELIVERED`; временный сбой (`408`/`425`/`429`/`5xx`, таймаут,
+   обрыв) → `PENDING` с backoff без лимита; постоянный/протокольный отказ (прочие статусы) → терминальное
+   `PARKED`, следующие отправки операции ждут (цепочка блокируется); истёкшая lease → попытка `ABANDONED`.
+   Устаревшая lease не может ни завершить, ни припарковать новую попытку.
 
-API (все — локальный демо-стенд, без аутентификации):
+API (все — локальный демо-стенд, без аутентификации; в Compose все host-порты, включая frontend-proxy
+`/emulator/*`, по умолчанию привязаны к `127.0.0.1` через `RTE_HOST_BIND_ADDRESS`):
 
 - `POST /api/external/tasks` — контракт v1;
 - `GET|PUT /api/control/fault-plan`, `POST /api/control/fault-plan/reset` — сценарий сбоев;

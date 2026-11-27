@@ -74,7 +74,7 @@ public abstract class AbstractEmulatorIT {
         jdbc.update("update ext_result_send_attempt set outcome = 'ABANDONED', finished_at = started_at"
                 + " where outcome = 'IN_PROGRESS'");
         jdbc.update("update ext_result_dispatch set state = 'DELIVERED', delivered_at = created_at, lease_token = null,"
-                + " locked_by = null, locked_until = null where state <> 'DELIVERED'");
+                + " locked_by = null, locked_until = null, parked_at = null where state <> 'DELIVERED'");
     }
 
     protected long count(String sql, Object... args) {

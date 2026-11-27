@@ -32,7 +32,7 @@ class EmulatorMigrationIT {
     void flywayAppliedOwnMigrationsSuccessfully() {
         List<Map<String, Object>> history = jdbc.queryForList("select version, description, success"
                 + " from flyway_schema_history where version is not null order by installed_rank");
-        assertThat(history).hasSize(2);
+        assertThat(history).hasSize(3);
         assertThat(history.get(0))
                 .containsEntry("version", "1")
                 .containsEntry("description", "emulator settings")
@@ -40,6 +40,10 @@ class EmulatorMigrationIT {
         assertThat(history.get(1))
                 .containsEntry("version", "2")
                 .containsEntry("description", "external operations faults results")
+                .containsEntry("success", true);
+        assertThat(history.get(2))
+                .containsEntry("version", "3")
+                .containsEntry("description", "result dispatch parked")
                 .containsEntry("success", true);
     }
 

@@ -37,7 +37,12 @@ public final class ResultReceiverStub implements AutoCloseable {
         return URI.create("http://127.0.0.1:" + server.getAddress().getPort());
     }
 
-    /** Следующие ответы; без сценария — {@code 202}. */
+    /** Сценарий: принять запрос и не отвечать дольше request-timeout клиента. */
+    public static final int HANG = -1;
+    /** Сценарий: прочитать запрос и закрыть соединение без ответа (транспортный сбой). */
+    public static final int CLOSE = -2;
+
+    /** Следующие ответы ({@code HTTP-статус}, {@link #HANG}, {@link #CLOSE}); без сценария — {@code 202}. */
     public void enqueue(Integer... codes) {
         statuses.addAll(List.of(codes));
     }
@@ -55,6 +60,19 @@ public final class ResultReceiverStub implements AutoCloseable {
         received.add(new Received(exchange.getRequestURI().getPath(),
                 new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
         Integer status = statuses.poll();
+        if (status != null && status == HANG) {
+            try {
+                Thread.sleep(3_000);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.close();
+            return;
+        }
+        if (status != null && status == CLOSE) {
+            exchange.close(); // без заголовков ответа: клиент видит обрыв соединения
+            return;
+        }
         exchange.sendResponseHeaders(status == null ? 202 : status, -1);
         exchange.close();
     }

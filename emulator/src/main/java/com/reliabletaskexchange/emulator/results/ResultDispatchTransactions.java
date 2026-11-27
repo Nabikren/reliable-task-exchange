@@ -21,6 +21,11 @@ import org.springframework.transaction.annotation.Transactional;
  *
  * <p>Порядок внутри операции строгий: отправка с {@code dispatch_seq = n} не захватывается, пока не доставлены все
  * предыдущие отправки той же операции. Так OLD_AFTER_NEW действительно приходит «новое, затем старое».
+ *
+ * <p>Исходы попытки: {@code 2xx} — {@code DELIVERED}; временный сбой — снова {@code PENDING} с backoff (без общего
+ * лимита); постоянный/протокольный отказ — терминальное {@code PARKED}, автоматически не повторяется и не
+ * восстанавливается при перезапуске. Припаркованная отправка блокирует цепочку: последующие отправки той же
+ * операции остаются {@code PENDING} и не обгоняют её (порядок важнее доставки «хвоста»).
  */
 @Service
 public class ResultDispatchTransactions {
@@ -131,9 +136,8 @@ public class ResultDispatchTransactions {
     @Transactional
     public boolean complete(Claim claim, ResultHttpClient.SendResult result) {
         Instant now = now();
-        int released;
-        if (result.delivered()) {
-            released = jdbc.sql("""
+        int released = switch (result.disposition()) {
+            case DELIVERED -> jdbc.sql("""
                     update ext_result_dispatch set state = 'DELIVERED', delivered_at = :now, lease_token = null,
                            locked_by = null, locked_until = null, last_error_code = null, updated_at = :now
                     where dispatch_id = :id and lease_token = :lease and state = 'IN_PROGRESS'
@@ -142,8 +146,7 @@ public class ResultDispatchTransactions {
                     .param("id", claim.dispatchId())
                     .param("lease", claim.leaseToken())
                     .update();
-        } else {
-            released = jdbc.sql("""
+            case RETRYABLE -> jdbc.sql("""
                     update ext_result_dispatch set state = 'PENDING', due_at = :due, lease_token = null,
                            locked_by = null, locked_until = null, last_error_code = :code, updated_at = :now
                     where dispatch_id = :id and lease_token = :lease and state = 'IN_PROGRESS'
@@ -154,7 +157,17 @@ public class ResultDispatchTransactions {
                     .param("id", claim.dispatchId())
                     .param("lease", claim.leaseToken())
                     .update();
-        }
+            case PERMANENT -> jdbc.sql("""
+                    update ext_result_dispatch set state = 'PARKED', parked_at = :now, lease_token = null,
+                           locked_by = null, locked_until = null, last_error_code = :code, updated_at = :now
+                    where dispatch_id = :id and lease_token = :lease and state = 'IN_PROGRESS'
+                    """)
+                    .param("code", result.errorCode())
+                    .param("now", odt(now))
+                    .param("id", claim.dispatchId())
+                    .param("lease", claim.leaseToken())
+                    .update();
+        };
         if (released != 1) {
             return false;
         }
@@ -163,7 +176,11 @@ public class ResultDispatchTransactions {
                        error_code = :code
                 where lease_token = :lease and outcome = 'IN_PROGRESS'
                 """)
-                .param("outcome", result.delivered() ? "DELIVERED" : "FAILED")
+                .param("outcome", switch (result.disposition()) {
+                    case DELIVERED -> "DELIVERED";
+                    case RETRYABLE -> "FAILED";
+                    case PERMANENT -> "REJECTED";
+                })
                 .param("now", odt(now))
                 .param("status", result.httpStatus(), java.sql.Types.INTEGER)
                 .param("code", result.errorCode(), java.sql.Types.VARCHAR)

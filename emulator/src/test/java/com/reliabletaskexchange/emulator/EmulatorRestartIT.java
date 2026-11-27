@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.reliabletaskexchange.emulator.execution.ExecutionService;
+import com.reliabletaskexchange.emulator.results.ResultDispatchTransactions;
+import com.reliabletaskexchange.emulator.results.ResultHttpClient;
 import com.reliabletaskexchange.emulator.support.EmulatorHttp;
 import com.reliabletaskexchange.emulator.support.EmulatorHttp.TaskPayload;
 import java.sql.Connection;
@@ -71,11 +73,28 @@ class EmulatorRestartIT {
             assertThat(execution.executeNext()).isEmpty();
             assertThat(http.get("/api/diagnostics/operations/" + task.businessKey() + "/execution-count")
                     .<Integer>json("$.executionCount")).isEqualTo(1);
+
+            // Постоянный отказ получателя паркует result dispatch.
+            ResultDispatchTransactions transactions = second.getBean(ResultDispatchTransactions.class);
+            ResultDispatchTransactions.Claim claim = transactions.claimNext().orElseThrow();
+            assertThat(transactions.complete(claim, new ResultHttpClient.SendResult(
+                    ResultHttpClient.Disposition.PERMANENT, 422, "HTTP_422"))).isTrue();
+        }
+
+        // После перезапуска PARKED не возвращается в очередь: ни восстановлением lease, ни захватом.
+        try (ConfigurableApplicationContext third = start()) {
+            ResultDispatchTransactions transactions = third.getBean(ResultDispatchTransactions.class);
+            assertThat(transactions.recoverExpired(100)).isZero();
+            assertThat(transactions.claimNext()).isEmpty();
+            var detail = new EmulatorHttp(port(third)).get("/api/diagnostics/operations/" + task.businessKey());
+            assertThat(detail.<String>json("$.dispatches[0].state")).isEqualTo("PARKED");
+            assertThat(detail.<String>json("$.dispatches[0].lastErrorCode")).isEqualTo("HTTP_422");
+            assertThat(detail.<Integer>json("$.dispatches[0].attemptCount")).isEqualTo(1);
         }
         assertThat(scalar("select count(*) from ext_execution where business_key = '" + task.businessKey() + "'"))
                 .isEqualTo("1");
         assertThat(scalar("select string_agg(version, ',' order by installed_rank) from flyway_schema_history"))
-                .isEqualTo("1,2");
+                .isEqualTo("1,2,3");
     }
 
     private static ConfigurableApplicationContext start() {

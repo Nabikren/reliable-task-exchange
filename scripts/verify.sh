@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Полная воспроизводимая проверка этапов C01–C04 (Linux/macOS/WSL/Git Bash).
+# Полная воспроизводимая проверка этапов C01–C04R1 (Linux/macOS/WSL/Git Bash).
 # Требуется только Docker (+ Compose v2). Java не нужна: Maven выполняется в контейнере JDK 21.
 # Node используется локально, если он есть, иначе — в контейнере node:22.
 #
@@ -121,10 +121,31 @@ run_frontend() {
   pass "frontend typecheck/test/build"
 }
 
+host_ips() { # host_ips [bind] — HostIp опубликованных портов по умолчанию docker-compose.yml (без .env)
+  : > .verify/empty.env
+  local json
+  if [ -n "${1:-}" ]; then
+    json="$(RTE_HOST_BIND_ADDRESS="$1" docker compose --env-file .verify/empty.env config --format json)"
+  else
+    json="$(env -u RTE_HOST_BIND_ADDRESS docker compose --env-file .verify/empty.env config --format json)"
+  fi
+  printf '%s' "$json" | tr -d ' \r\n' | grep -o '"host_ip":"[^"]*"' | sed 's/"host_ip":"//; s/"$//' | sort | uniq -c \
+    | awk '{printf "%s%sx%s", sep, $2, $1; sep=","}'
+}
+check_bindings() { # фактические host-привязки запущенного стека
+  local bind="${RTE_HOST_BIND_ADDRESS:-$(envval RTE_HOST_BIND_ADDRESS 127.0.0.1)}"
+  expect_eq "backend опубликован на" "$(dc port backend 8080 | tr -d '\r')" "$bind:$BACKEND_PORT"
+  expect_eq "emulator опубликован на" "$(dc port emulator 8081 | tr -d '\r')" "$bind:$EMULATOR_PORT"
+  expect_eq "frontend опубликован на" "$(dc port frontend 80 | tr -d '\r')" "$bind:$FRONTEND_PORT"
+}
+
 run_config() {
   step "3. docker compose config"
   docker compose config -q
   pass "docker compose config"
+  # G02-P2-003: по умолчанию все три host-порта (включая frontend-proxy к control API эмулятора) — только loopback.
+  expect_eq "HostIp по умолчанию (3 порта)" "$(host_ips)" "127.0.0.1x3"
+  expect_eq "HostIp при RTE_HOST_BIND_ADDRESS=0.0.0.0" "$(host_ips 0.0.0.0)" "0.0.0.0x3"
 }
 
 check_health_all() {
@@ -138,8 +159,8 @@ check_health_all() {
 check_data() { # check_data <phase>
   expect_eq "[$1] backend flyway V1..V3" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
     "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
-  expect_eq "[$1] emulator flyway V1..V2" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
-    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true"
+  expect_eq "[$1] emulator flyway V1..V3" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
+    "select string_agg(version||':'||success, ',' order by installed_rank) from flyway_schema_history where version is not null")" "1:true,2:true,3:true"
   expect_eq "[$1] backend seed" "$(sql backend-db "$BACKEND_DB_USER" "$BACKEND_DB_NAME" \
     "select string_agg(username||'/'||role, ',' order by id) from demo_user")" "initiator/INITIATOR,operator/OPERATOR"
   expect_eq "[$1] emulator seed" "$(sql emulator-db "$EMULATOR_DB_USER" "$EMULATOR_DB_NAME" \
@@ -153,6 +174,7 @@ run_stack() {
   dc up -d --wait --wait-timeout 300
   [ "$(dc ps --status running -q | wc -l | tr -d ' ')" = "5" ] && pass "запущено 5 контейнеров" || fail "ожидалось 5 контейнеров"
   check_health_all
+  check_bindings
   check_data "after up"
 
   step "5. Серверное разграничение ролей (seed-пользователи, HTTP Basic)"

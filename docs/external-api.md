@@ -92,5 +92,9 @@ Content-Type: application/json
 | fault `CONTENT_REJECTED` | `422` до принятия | `PERMANENT_ERROR` |
 | fault `LOSE_RESPONSE_AFTER_EXECUTION` | операция принята и **исполнена**, ответ не отправляется (запрос удерживается) | `UNKNOWN` → повтор с новым `attemptId` → `202` |
 
+Приоритет (C04R1): невалидный запрос (`400`/`422`) и конфликт идентичности (`409`) определяются **до**
+применения delivery-fault и не расходуют его; fault-режим действует только на валидный непротиворечивый
+запрос — новый или повтор.
+
 Тела ошибок — `application/problem+json` с полем `code`; backend их не читает. Число HTTP-запросов не равно
 числу исполнений: независимый счётчик — `GET /api/diagnostics/operations/{businessKey}/execution-count`.
