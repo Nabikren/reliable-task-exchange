@@ -63,7 +63,17 @@ describe('вход и роли', () => {
   });
 
   it('оператор видит очередь проблем и не видит создание и отчёт инициатора', async () => {
-    fakeBackend({ 'GET /backend/api/operator/incidents': () => json(200, page([])) });
+    // Ответ очереди удерживается барьером: сначала виден «Загрузка…», empty state — только после ответа API.
+    let releaseIncidents!: () => void;
+    const incidentsReleased = new Promise<void>((resolve) => {
+      releaseIncidents = resolve;
+    });
+    const backend = fakeBackend({
+      'GET /backend/api/operator/incidents': async () => {
+        await incidentsReleased;
+        return json(200, page([]));
+      },
+    });
     await renderAs('operator', '');
     const nav = await screen.findByRole('navigation', { name: 'Основная навигация' });
     expect(within(nav).getAllByRole('link').map((a) => a.textContent)).toEqual([
@@ -72,7 +82,12 @@ describe('вход и роли', () => {
       'Журнал результатов',
     ]);
     expect(await screen.findByRole('heading', { name: 'Очередь проблем' })).toBeInTheDocument();
-    expect(screen.getByText('Открытых проблем нет.')).toBeInTheDocument();
+    await waitFor(() => expect(backend.apiCalls('GET', '/backend/api/operator/incidents')).toHaveLength(1));
+    expect(screen.getByText('Загрузка…')).toBeInTheDocument();
+    expect(screen.queryByText('Открытых проблем нет.')).not.toBeInTheDocument();
+    releaseIncidents();
+    expect(await screen.findByText('Открытых проблем нет.')).toBeInTheDocument();
+    expect(screen.queryByText('Загрузка…')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Создать задание' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Отчёт выполненных' })).not.toBeInTheDocument();
   });
